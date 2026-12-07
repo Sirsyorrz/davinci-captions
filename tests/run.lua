@@ -201,5 +201,15 @@ do
   check("matched words keep whisper time", out[6].matched and out[6].s == 3000)
 end
 
+do
+  local segs = { { text = "Oh, why? I should have made something for", s = 3157, e = 3343 }, { text = "the OBS plugin for", s = 3343, e = 3416 } }
+  local ws = timing.estimate(segs)
+  local caps = chunk.bySubtitle(ws)
+  check("one caption per subtitle", #caps == 2 and caps[2].first == 9, #caps)
+  check("subtitle lines text", chunk.toEditorText(ws, caps) == "Oh, why? I should have made something for\nthe OBS plugin for")
+  local placed = chunk.place(ws, caps, 60, chunk.defaults)
+  check("subtitle captions start with their subtitle", placed[1].s == 3157 and placed[2].s == 3343, placed[2].s)
+end
+
 print(string.format("%d/%d passed", count - failures, count))
 os.exit(failures == 0 and 0 or 1)

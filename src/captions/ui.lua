@@ -5,6 +5,7 @@ local pipeline = require("captions.pipeline")
 local whisper = require("captions.whisper")
 local rapi = require("captions.resolve")
 local session = require("captions.session")
+local chunk = require("captions.chunk")
 
 local M = {}
 
@@ -113,6 +114,8 @@ function M.run(resolve, fu)
     ui:TextEdit({ ID = "Editor", Font = ui:Font({ Family = "Monospace", PixelSize = 13 }), LineWrapMode = "NoWrap" }),
     row(ui:Button({ ID = "Regroup", Text = "Re-split captions",
       ToolTip = "Throw away the lines above and split the subtitles into captions again, using the Layout settings on the Style tab (characters per line, lines, max words, seconds). Use it after changing those settings." }),
+      ui:Button({ ID = "ResolveLines", Text = "Use Resolve's lines",
+        ToolTip = "One caption per subtitle, split and timed exactly like Resolve's subtitle track. Replaces the lines above." }),
       ui:Label({ ID = "EditorInfo", Text = "" })),
   })
 
@@ -412,6 +415,15 @@ function M.run(resolve, fu)
     local _, tl = rapi.context(resolve)
     if tl then session.save(tl, state.track, state, itm.Editor.PlainText) end
     status("Re-split the subtitles with the current Layout settings. Earlier edits to the lines were replaced.")
+  end
+
+  function win.On.ResolveLines.Clicked()
+    if not state then return status("Load subtitles first.") end
+    itm.Editor.PlainText = chunk.toEditorText(state.words, chunk.bySubtitle(state.words))
+    editorInfo()
+    local _, tl = rapi.context(resolve)
+    if tl then session.save(tl, state.track, state, itm.Editor.PlainText) end
+    status("One caption per subtitle line, as Resolve split them. Generate to place them.")
   end
 
   function win.On.Editor.TextChanged()

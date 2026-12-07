@@ -119,6 +119,20 @@ function M.toEditorText(words, captions)
   return table.concat(lines, "\n")
 end
 
+-- One caption per subtitle, exactly as Resolve split them.
+function M.bySubtitle(words)
+  local captions = {}
+  for i, w in ipairs(words) do
+    local last = captions[#captions]
+    if last and words[last.last].seg == w.seg then
+      last.last = i
+    else
+      captions[#captions + 1] = { first = i, last = i }
+    end
+  end
+  return captions
+end
+
 -- Read the edited text back. Words keep the timing of the word they match in
 -- the previous version; new or changed words are fitted in between.
 function M.fromEditorText(editor, words)
