@@ -5,6 +5,7 @@ local chunk = require("captions.chunk")
 local whisper = require("captions.whisper")
 local rapi = require("captions.resolve")
 local sync = require("captions.sync")
+local text = require("captions.text")
 
 local M = {}
 
@@ -48,7 +49,8 @@ function M.accurate(resolve, project, timeline, state, tools, language, range, s
   local fps = rapi.fps(timeline)
   local indexes = {}
   for i, w in ipairs(state.words) do
-    if inRange(state.segments[w.seg], range) then indexes[#indexes + 1] = i end
+    local seg = state.segments[w.seg]
+    if seg and inRange(seg, range) then indexes[#indexes + 1] = i end
   end
   if #indexes == 0 then return false, "There are no subtitles between In and Out" end
   local dir = rapi.renderDir(resolve)
@@ -129,9 +131,10 @@ function M.update(resolve, project, timeline, track, state, editorText, preset, 
   local captions, range = M.captions(timeline, state, editorText, preset)
   if not captions then return nil, range end
   resolve:OpenPage("edit")
-  local r, uerr = rapi.update(project, timeline, track, template, captions, preset, a.base, range, onProgress)
-  if not r then return nil, uerr end
   local records = sync.records(state, track)
+  local owned = next(records) and records or nil
+  local r, uerr = rapi.update(project, timeline, track, template, captions, preset, a.base, range, onProgress, owned)
+  if not r then return nil, uerr end
   for _, id in ipairs(r.removedIds) do records[id] = nil end
   sync.record(state, track, r.kept)
   sync.record(state, track, r.placed)
@@ -143,15 +146,20 @@ end
 -- whole track. Deleted clips are forgotten, moved or trimmed ones pinned and
 -- their animation refitted. A track that lost all its recorded clips was
 -- cleared or removed, so it is forgotten without touching the list.
+-- Clips on those tracks that weren't placed by this tool (added or copied by
+-- hand) are returned in `found` for M.adopt.
 function M.reconcile(timeline, state, frame, radius)
-  local result = { deleted = {}, changed = {}, cleared = {} }
+  local result = { deleted = {}, changed = {}, cleared = {}, found = {} }
   for trackKey, records in pairs(state.clips or {}) do
     local track = tonumber(trackKey)
     if track and next(records) then
       local observed, window, count = rapi.observe(timeline, track, frame, radius or 8)
       local missing, changed = sync.diff(records, observed, window)
       local byId = {}
-      for _, o in ipairs(observed) do byId[o.id] = o.item end
+      for _, o in ipairs(observed) do
+        byId[o.id] = o.item
+        if not records[o.id] then result.found[#result.found + 1] = { item = o.item, id = o.id, s = o.s, e = o.e, track = track } end
+      end
       if #missing > 0 then
         local present = count > 0 and rapi.itemIds(timeline, track) or {}
         local gone = {}
@@ -173,11 +181,12 @@ function M.reconcile(timeline, state, frame, radius)
         if #gone > 0 and #gone == total then
           state.clips[trackKey] = nil
           result.cleared[#result.cleared + 1] = track
-          gone, changed = {}, {}
+          gone, changed, result.found = {}, {}, {}
         end
         for _, m in ipairs(gone) do
           records[m.id] = nil
           sync.unpin(state, m.rec)
+          if m.rec.seg then M.dropWords(state, m.rec.seg) end
           result.deleted[#result.deleted + 1] = m.rec
         end
       end
@@ -189,6 +198,90 @@ function M.reconcile(timeline, state, frame, radius)
     end
   end
   return result
+end
+
+-- Words of a caption added by hand, removed when its clip is deleted.
+function M.dropWords(state, seg)
+  local kept = {}
+  for _, w in ipairs(state.words) do
+    if w.seg ~= seg then kept[#kept + 1] = w end
+  end
+  state.words = kept
+end
+
+local function spreadWords(flat, s, e)
+  local ws = text.words(flat)
+  local total = 0
+  for _, w in ipairs(ws) do total = total + #w + 1 end
+  local out, at = {}, s
+  for _, w in ipairs(ws) do
+    local len = (e - s) * (#w + 1) / total
+    out[#out + 1] = { text = w, s = math.floor(at + 0.5), e = math.floor(at + len + 0.5) }
+    at = at + len
+  end
+  return out
+end
+
+-- Turn clips found by M.reconcile into captions: a line in the list where
+-- their time falls, words spread over the clip, and a pin holding it where
+-- it is. Returns the new editor text, how many were added and the ids of
+-- clips without a Text+ (never captions, so not worth checking again).
+function M.adopt(state, editorText, found)
+  local noText = {}
+  if #found == 0 then return editorText, 0, noText end
+  local words, caps = chunk.fromEditorText(editorText, state.words)
+  local lines = {}
+  for line in (editorText .. "\n"):gmatch("([^\n]*)\n") do lines[#lines + 1] = line end
+  if lines[#lines] == "" and #lines > 1 then table.remove(lines) end
+  -- line number of each caption (blank lines don't make captions)
+  local lineOf, k = {}, 0
+  for i, line in ipairs(lines) do
+    if line:match("%S") then
+      k = k + 1
+      lineOf[k] = i
+    end
+  end
+  local adds = {}
+  for _, f in ipairs(found) do
+    local _, _, raw = rapi.clipText(f.item)
+    if not raw then noText[#noText + 1] = f.id end
+    local flat = raw and table.concat(text.words(raw), " ") or ""
+    if flat ~= "" then
+      local before
+      for ci, c in ipairs(caps) do
+        if words[c.first].s > f.s then before = ci break end
+      end
+      local at = before and words[caps[before].first].s or math.huge
+      local wordIndex = #state.words + 1
+      for i, w in ipairs(state.words) do
+        if w.s >= at then wordIndex = i break end
+      end
+      adds[#adds + 1] = { f = f, flat = flat, line = before and lineOf[before] or #lines + 1, wordIndex = wordIndex }
+    end
+  end
+  -- insert from the back so earlier positions stay valid; for the same
+  -- position, later clips go in first and end up after the earlier ones
+  table.sort(adds, function(a, b)
+    if a.line ~= b.line then return a.line > b.line end
+    return a.f.s > b.f.s
+  end)
+  for _, a in ipairs(adds) do
+    local f = a.f
+    local seg = "m:" .. f.id
+    local spread = spreadWords(a.flat, f.s, f.e)
+    for j = #spread, 1, -1 do
+      local w = spread[j]
+      table.insert(state.words, a.wordIndex, { text = w.text, s = w.s, e = w.e, seg = seg })
+    end
+    table.insert(lines, a.line, a.flat)
+    local rel = {}
+    for _, w in ipairs(spread) do rel[#rel + 1] = { text = w.text, s = w.s - f.s, e = w.e - f.s } end
+    rapi.adoptItem(f.item, a.flat, rel)
+    sync.record(state, f.track, { { id = f.id, s = f.s, e = f.e, origS = f.s, key = sync.key(a.flat), seg = seg } })
+    sync.pin(state, sync.records(state, f.track)[f.id], f.s, f.e)
+  end
+  if #adds == 0 then return editorText, 0, noText end
+  return table.concat(lines, "\n"), #adds, noText
 end
 
 return M

@@ -445,8 +445,24 @@ end
 -- trimmed or not) and are only restyled, which also keeps Inspector edits.
 -- Clips whose line was split, merged, reworded or removed are replaced, and
 -- the new ones are fitted around the clips that stayed.
-function M.update(project, timeline, track, template, captions, preset, baseCompPath, range, onProgress)
-  local existing = M.captionItems(timeline, track, range)
+-- `owned`: ids of the clips this tool placed on the track. Only those are
+-- ever replaced or removed; anything else (clips added or copied by hand) is
+-- left alone and new captions are fitted around it. Without `owned` (a track
+-- from before clips were recorded) every tagged clip counts as placed here.
+function M.update(project, timeline, track, template, captions, preset, baseCompPath, range, onProgress, owned)
+  local existing, obstacles = {}, {}
+  if owned then
+    for _, x in ipairs(M.captionItems(timeline, track, range)) do
+      if owned[x.item:GetUniqueId()] then existing[#existing + 1] = x end
+    end
+  else
+    existing = M.captionItems(timeline, track, range)
+  end
+  local mine = {}
+  for _, x in ipairs(existing) do mine[x.item:GetUniqueId()] = true end
+  for _, item in ipairs(timeline:GetItemListInTrack("video", track) or {}) do
+    if not mine[item:GetUniqueId()] then obstacles[#obstacles + 1] = { item = item, s = item:GetStart(), e = item:GetEnd() } end
+  end
   local fps = M.fps(timeline)
   local reach = math.floor(10 * fps)
   local byText = {}
@@ -478,18 +494,24 @@ function M.update(project, timeline, track, template, captions, preset, baseComp
   end
   if #remove > 0 then timeline:DeleteClips(remove, false) end
 
-  -- new captions go in the gaps the kept clips leave
-  table.sort(keep, function(a, b) return a.s < b.s end)
+  -- new captions go in the gaps the kept clips and the user's own clips leave
+  local blocked = {}
+  for _, x in ipairs(keep) do blocked[#blocked + 1] = x end
+  for _, x in ipairs(obstacles) do blocked[#blocked + 1] = x end
+  table.sort(blocked, function(a, b) return a.s < b.s end)
   local fitted, nextStarts, skipped = {}, {}, 0
   local k = 1
   for i, c in ipairs(add) do
-    while keep[k] and keep[k].e <= c.s do k = k + 1 end
+    while blocked[k] and blocked[k].e <= c.s do k = k + 1 end
     local s, e = c.s, c.e
-    if keep[k] and keep[k].s <= s then s = keep[k].e end
+    while blocked[k] and blocked[k].s <= s do
+      s = math.max(s, blocked[k].e)
+      k = k + 1
+    end
     local limit = add[i + 1] and add[i + 1].s or math.huge
-    for j = k, #keep do
-      if keep[j].s >= s then
-        limit = math.min(limit, keep[j].s)
+    for j = k, #blocked do
+      if blocked[j].s >= s then
+        limit = math.min(limit, blocked[j].s)
         break
       end
     end
@@ -513,6 +535,29 @@ function M.update(project, timeline, track, template, captions, preset, baseComp
   if type(placeFailed) == "string" then return nil, placeFailed end
   return { restyled = restyled, added = #fitted, removed = #remove, failed = failed + (placeFailed or 0) + skipped,
     placed = placed or {}, kept = kept, removedIds = removedIds }
+end
+
+-- The comp, Text+ and shown text of a clip, or nil if it has no Text+.
+function M.clipText(item)
+  if item:GetFusionCompCount() == 0 then return nil end
+  local comp = item:GetFusionCompByIndex(1)
+  local tool = comp and style.textTool(comp)
+  if not tool then return nil end
+  return comp, tool, style.getText(comp, tool) or ""
+end
+
+-- Tag a clip the user added by hand as a caption, with its words spread over
+-- it (`words`: clip-relative { text, s, e }). A copy of a caption clip keeps
+-- the animation settings it came with, so it can still be refitted.
+function M.adoptItem(item, flat, words)
+  local comp = item:GetFusionCompByIndex(1)
+  local old = comp:GetData(style.DATA_KEY)
+  old = type(old) == "table" and old or {}
+  comp:SetData(style.DATA_KEY, {
+    text = flat, words = words, origS = item:GetStart(),
+    anim = old.anim, base = old.base, captured = old.captured,
+    start = item:GetStart(), dur = item:GetDuration(), origin = compOrigin(comp),
+  })
 end
 
 -- Save the selected caption's comp as the look and animation of a preset.

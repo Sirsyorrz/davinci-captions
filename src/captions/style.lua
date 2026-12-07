@@ -6,6 +6,8 @@ local text = require("captions.text")
 
 local M = {}
 
+local SPLINE_TYPES = { BezierSpline = true, XYPath = true, PolyPath = true }
+
 M.DATA_KEY = "DavinciCaptions"
 
 function M.textTool(comp)
@@ -140,7 +142,8 @@ local function applyPlan(comp, tool, plan, origin)
   origin = origin or 0
   for id, keys in pairs(plan) do
     tool[id] = nil
-    if id == "Center" then
+    local _, sample = next(keys)
+    if id == "Center" or type(sample) == "table" then
       tool[id] = comp:XYPath()
       -- an element's inputs can be missing on a captured Text+; skip those
       local input = tool[id]
@@ -159,13 +162,94 @@ local function applyPlan(comp, tool, plan, origin)
   end
 end
 
+-- Custom animation captured from a Text+ the user keyframed: every animated
+-- input sampled each frame, split at the clip's middle into an in part
+-- (frames from the start) and an out part (frames before the end). Size is
+-- kept relative to the resting size and Center as an offset from the
+-- resting position, so the animation fits any look; anything else is used
+-- as is.
+local RELATIVE = { Size = "ratio", Center = "offset" }
+local SKIP_INPUTS = { StyledText = true }
+
+function M.captureAnimation(tool, origin, dur)
+  origin = origin or 0
+  local half = math.floor((dur - 1) / 2)
+  local custom = { inLen = 0, outLen = 0, inputs = {} }
+  for _, inp in pairs(tool:GetInputList() or {}) do
+    local id = inp:GetAttrs().INPS_ID
+    local out = not SKIP_INPUTS[id] and inp:GetConnectedOutput()
+    local src = out and out:GetTool()
+    if src and SPLINE_TYPES[src:GetAttrs().TOOLS_RegID] then
+      local inLast, outFirst
+      for _, t in pairs(inp:GetKeyFrames() or {}) do
+        local f = type(t) == "number" and t - origin
+        -- the list also holds entries outside the clip (0, -1e9) that aren't keys
+        if f and f >= 0 and f <= dur - 1 then
+          if f <= half then inLast = math.max(inLast or 0, f) else outFirst = math.min(outFirst or f, f) end
+        end
+      end
+      local rest = tool:GetInput(id, origin + half)
+      local kind = RELATIVE[id] or "abs"
+      if kind == "ratio" and (type(rest) ~= "number" or rest == 0) then kind = "abs" end
+      local function value(f)
+        local v = tool:GetInput(id, origin + f)
+        if type(v) == "number" then
+          return kind == "ratio" and v / rest or v
+        elseif type(v) == "table" and type(v[1]) == "number" and type(v[2]) == "number" then
+          if kind == "offset" and type(rest) == "table" then return { v[1] - rest[1], v[2] - rest[2] } end
+          return { v[1], v[2] }
+        end
+      end
+      local entry = { kind = kind, inKeys = {}, outKeys = {} }
+      if inLast and inLast > 0 then
+        for f = 0, inLast do entry.inKeys[#entry.inKeys + 1] = { f, value(f) } end
+        custom.inLen = math.max(custom.inLen, inLast)
+      end
+      if outFirst and outFirst < dur - 1 then
+        for f = outFirst, dur - 1 do entry.outKeys[#entry.outKeys + 1] = { f - (dur - 1), value(f) } end
+        custom.outLen = math.max(custom.outLen, dur - 1 - outFirst)
+      end
+      if (#entry.inKeys > 0 and entry.inKeys[1][2] ~= nil) or (#entry.outKeys > 0 and entry.outKeys[1][2] ~= nil) then
+        custom.inputs[id] = entry
+      end
+    end
+  end
+  if not next(custom.inputs) then return nil end
+  return custom
+end
+
+-- Add the in or out part of a captured animation, stretched to `frames`.
+function M.customKeys(plan, tool, custom, part, frames, last)
+  local length = part == "in" and custom.inLen or custom.outLen
+  if not length or length <= 0 then return end
+  local scale = frames / length
+  for id, entry in pairs(custom.inputs or {}) do
+    local keys = part == "in" and entry.inKeys or entry.outKeys
+    if keys and #keys > 0 then
+      local rest = tool:GetInput(id)
+      for _, k in ipairs(keys) do
+        local f, v = k[1], k[2]
+        if v ~= nil then
+          local at = part == "in" and math.floor(f * scale + 0.5) or last + math.floor(f * scale + 0.5)
+          if entry.kind == "ratio" and type(rest) == "number" then
+            v = rest * v
+          elseif entry.kind == "offset" and type(rest) == "table" and type(v) == "table" then
+            v = { rest[1] + v[1], rest[2] + v[2] }
+          end
+          key(plan, id, math.max(0, math.min(last, at)), v)
+        end
+      end
+    end
+  end
+end
+
 local function inOut(tool, plan, anim, dur, look)
   local inF = math.max(0, math.min(anim.inFrames, math.floor(dur / 2)))
   local outF = math.max(0, math.min(anim.outFrames, math.floor(dur / 2)))
   local last = dur - 1
   local elements = enabledElements(tool)
-  local fadeIn = anim.inStyle ~= "none" and inF > 0
-  local fadeOut = anim.outStyle ~= "none" and outF > 0
+  local fadeIn = anim.inStyle ~= "none" and anim.inStyle ~= "custom" and inF > 0
+  local fadeOut = anim.outStyle ~= "none" and anim.outStyle ~= "custom" and outF > 0
   if fadeIn or fadeOut then
     for _, e in ipairs(elements) do
       local o = tool:GetInput("Opacity" .. e) or 1
@@ -183,8 +267,9 @@ local function inOut(tool, plan, anim, dur, look)
 
   local size = tool:GetInput("Size") or look.size
   if anim.inStyle == "pop" and inF > 0 then
-    key(plan, "Size", 0, size * 0.55)
-    key(plan, "Size", math.max(1, math.floor(inF * 0.65)), size * 1.08)
+    local peakAt = math.max(1, math.min(inF - 1, math.floor(inF * (anim.popPeakAt or 65) / 100 + 0.5)))
+    key(plan, "Size", 0, size * (anim.popFrom or 55) / 100)
+    if inF > 1 then key(plan, "Size", peakAt, size * (anim.popPeak or 108) / 100) end
     key(plan, "Size", inF, size)
   end
   if anim.outStyle == "pop" and outF > 0 then
@@ -202,6 +287,11 @@ local function inOut(tool, plan, anim, dur, look)
   if anim.outStyle == "sink" and outF > 0 then
     key(plan, "Center", last - outF, { x, y })
     key(plan, "Center", last, { x, y - lift })
+  end
+
+  if anim.custom then
+    if anim.inStyle == "custom" and inF > 0 then M.customKeys(plan, tool, anim.custom, "in", inF, last) end
+    if anim.outStyle == "custom" and outF > 0 then M.customKeys(plan, tool, anim.custom, "out", outF, last) end
   end
 end
 
@@ -340,8 +430,6 @@ function M.animate(comp, tool, caption, anim, look, dur, origin)
   comp:Unlock()
   if not ok then error(err) end
 end
-
-local SPLINE_TYPES = { BezierSpline = true, XYPath = true, PolyPath = true }
 
 -- Stretch a captured preset's keyframes to a caption of a different length:
 -- keys in the first half stay tied to the start, the rest to the end, and

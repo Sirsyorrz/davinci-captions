@@ -9,8 +9,9 @@ M.MODE_LABELS = {
   highlight = "Highlight spoken word",
   typewriter = "Typewriter",
 }
-M.IN_STYLES = { "none", "fade", "pop", "rise" }
-M.OUT_STYLES = { "none", "fade", "pop", "sink" }
+M.IN_STYLES = { "none", "fade", "pop", "rise", "custom" }
+M.OUT_STYLES = { "none", "fade", "pop", "sink", "custom" }
+M.STYLE_LABELS = { custom = "custom (from a Text+)" }
 M.CASES = { "none", "upper", "lower", "title" }
 
 M.defaults = {
@@ -46,6 +47,13 @@ M.defaults = {
     outStyle = "fade",
     outFrames = 4,
     highlightColor = "#FFD400",
+    -- pop: start size, overshoot size (percent of the final size) and when
+    -- the overshoot peaks (percent of the In frames)
+    popFrom = 55,
+    popPeak = 108,
+    popPeakAt = 65,
+    -- keyframes captured from a Text+ for the "custom" in/out style
+    custom = false,
   },
   -- set when the look comes from a Text+ the user styled in Resolve
   captured = false,

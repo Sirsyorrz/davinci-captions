@@ -42,8 +42,15 @@ local function breakCost(words, j, fps, r)
   return cost
 end
 
+-- Words of a caption added by hand on the timeline (see pipeline.adopt).
+local function handMade(w) return type(w.seg) == "string" end
+
 -- Cost of a caption spanning words i..j, or nil when it breaks a hard limit.
+-- A caption added by hand is never merged with others. Checking the first
+-- pair is enough because M.segment grows captions one word to the left at
+-- a time and stops at the first nil.
 local function captionCost(words, i, j, fps, r)
+  if i < j and (handMade(words[i]) or handMade(words[i + 1])) and words[i].seg ~= words[i + 1].seg then return nil end
   local count = j - i + 1
   local len = joinedLength(words, i, j)
   local capacity = r.maxCharsPerLine * r.maxLines

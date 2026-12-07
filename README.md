@@ -45,6 +45,7 @@ How long each caption stays up is set on the Style tab: **Hold after** (seconds 
 - Change a caption's words in the Inspector and that line in the list changes to match.
 - Delete a caption clip and its line is removed from the list.
 - Move or trim a caption clip and its animation is refitted to the new length straight away. The new timing is remembered, so Apply to track and the list keep it.
+- Add a Text+ to a caption track yourself (from the Effects library, or by copying a caption clip) for something the subtitles missed, and it is added to the list as its own caption, at its place in time. Apply to track restyles it with the preset but keeps its text, position and length, and Re-split never merges it with other lines. Apply only ever replaces or removes clips this tool placed.
 
 Moves and trims are only noticed near the playhead while the window is open, and the whole track is checked when you press Generate or Apply or open the window, so edits made while it was closed are picked up too.
 
@@ -64,6 +65,10 @@ Changing Chars per line, Lines, Max words or Max seconds re-splits the Captions 
 | Short-Form Punch | 1 to 3 big uppercase words, spoken word in green |
 
 **Your own presets:** change anything in the Style tab, type a name and click **Save**.
+
+**Pop:** with In set to pop, **Pop start** is the size it starts at, **Pop peak** how big it overshoots before settling on the real size (100% for no overshoot), and **Peak at** when the overshoot happens, as a share of the In frames. For a bigger pop try 40% / 125% / 60% with 8 In frames.
+
+**Your own animation (flip, spin, slide, anything):** put a Text+ on the timeline and keyframe it in the Inspector's **Title** tab: Layout (Size, Position, Angle X/Y/Z for flips and spins), Transform, opacity of any element. Put the intro keys in the first half of the clip and the outro keys in the second half. Select the clip, type a preset name and click **From selected Text+** next to Custom in the Animation section. Only the keyframes are taken; the look still comes from the Style tab. In and Out are set to custom, and their Frames stretch the animation. Size is applied relative to each caption's size and Position as an offset from where the caption sits, so it works with any look. Everything animated on that Text+ is captured, so start from a fresh Text+ rather than a caption clip that already has the pop or fade on it.
 
 **From a Text+ you styled:** put a Text+ on the timeline, style it and keyframe it in the Inspector's **Title** tab (keyframes in the Video tab, like Zoom or Position, live on the clip and can't be copied). Select it, type a preset name and click **Use selected Text+**. Keyframes in the first half of the clip stay tied to the start of each caption, the rest to the end, so an intro and outro animation fit captions of any length.
 

@@ -24,11 +24,12 @@ function M.records(state, track)
   return state.clips[k]
 end
 
--- `placed`: { id, s, e, origS, key } per clip just put on the track.
+-- `placed`: { id, s, e, origS, key } per clip just put on the track, plus
+-- `seg` for a caption the user added by hand (its words' segment).
 function M.record(state, track, placed)
   local records = M.records(state, track)
   for _, p in ipairs(placed or {}) do
-    if p.id then records[p.id] = { s = p.s, e = p.e, origS = p.origS, key = p.key } end
+    if p.id then records[p.id] = { s = p.s, e = p.e, origS = p.origS, key = p.key, seg = p.seg } end
   end
 end
 

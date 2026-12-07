@@ -373,6 +373,81 @@ do
   for _ = 1, 8 do table.remove(tracks[2], 3) end
   res = pipeline.reconcile(tl, state)
   check("reconcile many deletions", #res.deleted == 8, #res.deleted)
+
+  -- a Text+ added by hand becomes a caption in the list
+  local chunk = require("captions.chunk")
+  local rapi = require("captions.resolve")
+  local presets = require("captions.presets")
+  local function textClip(id, s, e, shown)
+    local it = item(id, s, e)
+    local tool = { Name = "Template", GetInput = function(_, k) if k == "StyledText" then return shown end end }
+    local comp = { data = nil,
+      GetToolList = function(_, _, kind) return kind == "TextPlus" and { tool } or {} end,
+      GetData = function(self) return self.data end,
+      SetData = function(self, _, v) self.data = v end,
+      GetAttrs = function() return { COMPN_GlobalStart = 0 } end }
+    it.comp = comp
+    it.GetFusionCompCount = function() return 1 end
+    it.GetFusionCompByIndex = function() return comp end
+    return it
+  end
+  state = fresh()
+  state.words = {}
+  local lines = {}
+  for i = 1, 30 do
+    state.words[i] = { text = "w" .. i, s = i * 100, e = i * 100 + 60, seg = i }
+    lines[i] = "w" .. i
+  end
+  local editor = table.concat(lines, "\n")
+  table.insert(tracks[2], 16, textClip("h1", 1590, 1680, "hello\nthere"))
+  table.insert(tracks[2], 1, item("v1", 0, 50))
+  res = pipeline.reconcile(tl, state)
+  check("reconcile finds hand-made clips", #res.found == 2 and #res.deleted == 0, #res.found)
+  local newText, n, noText = pipeline.adopt(state, editor, res.found)
+  local out = {}
+  for line in (newText .. "\n"):gmatch("([^\n]*)\n") do out[#out + 1] = line end
+  check("adopt adds a line in time order", n == 1 and out[15] == "w15" and out[16] == "hello there" and out[17] == "w16", out[16])
+  check("adopt skips clips without Text+", #noText == 1 and noText[1] == "v1")
+  check("adopt records and pins", sync.records(state, 2)["h1"] and sync.records(state, 2)["h1"].seg == "m:h1"
+    and state.pins and state.pins[#state.pins].s == 1590)
+  check("adopt tags the clip", tracks[2][17].comp.data and tracks[2][17].comp.data.text == "hello there" and #tracks[2][17].comp.data.words == 2)
+  local words, caps = chunk.fromEditorText(newText, state.words)
+  local caps2 = rapi.buildCaptions(words, caps, 30, presets.defaults, state.pins)
+  local hand
+  for _, c in ipairs(caps2) do if c.text == "hello there" then hand = c end end
+  check("adopted caption keeps its clip time", hand and hand.s == 1590 and hand.e == 1680, hand and (hand.s .. "-" .. hand.e))
+  res = pipeline.reconcile(tl, state)
+  check("adopted clip is known afterwards", #res.found == 1 and res.found[1].id == "v1")
+  -- re-split never merges a hand-made caption with its neighbours
+  local resplit = chunk.segment(state.words, 30, presets.defaults.layout)
+  local alone = false
+  for _, c in ipairs(resplit) do
+    if state.words[c.first].text == "hello" then alone = state.words[c.last].text == "there" and c.first > 1 and state.words[c.first - 1].seg ~= "m:h1" end
+  end
+  check("re-split keeps hand-made caption whole", alone)
+  -- deleting it drops its words too
+  table.remove(tracks[2], 17)
+  res = pipeline.reconcile(tl, state)
+  local left = 0
+  for _, w in ipairs(state.words) do if w.seg == "m:h1" then left = left + 1 end end
+  check("deleting hand-made caption drops its words", #res.deleted == 1 and left == 0)
+end
+
+do
+  -- custom animation keys stretched onto a caption
+  local style = require("captions.style")
+  local custom = { inLen = 4, outLen = 2, inputs = {
+    Size = { kind = "ratio", inKeys = { { 0, 0.5 }, { 2, 1.2 }, { 4, 1 } }, outKeys = { { -2, 1 }, { 0, 0 } } },
+    AngleZ = { kind = "abs", inKeys = { { 0, 90 }, { 4, 0 } }, outKeys = {} },
+    Center = { kind = "offset", inKeys = { { 0, { 0, -0.1 } }, { 4, { 0, 0 } } }, outKeys = {} },
+  } }
+  local tool = { GetInput = function(_, id) if id == "Size" then return 0.1 elseif id == "Center" then return { 0.5, 0.2 } end return 0 end }
+  local plan = {}
+  style.customKeys(plan, tool, custom, "in", 8, 99)
+  style.customKeys(plan, tool, custom, "out", 2, 99)
+  check("custom in stretched", plan.Size[0] == 0.05 and math.abs(plan.Size[4] - 0.12) < 1e-9 and plan.Size[8] == 0.1 and plan.AngleZ[8] == 0)
+  check("custom out tied to end", plan.Size[97] == 0.1 and plan.Size[99] == 0)
+  check("custom offset", plan.Center[0][1] == 0.5 and math.abs(plan.Center[0][2] - 0.1) < 1e-9)
 end
 
 print(string.format("%d/%d passed", count - failures, count))

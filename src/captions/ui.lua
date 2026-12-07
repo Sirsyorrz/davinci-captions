@@ -79,6 +79,9 @@ local FIELDS = {
   { "animation.outStyle", "OutStyle", "choice", presets.OUT_STYLES },
   { "animation.outFrames", "OutFrames", "int" },
   { "animation.highlightColor", "HighlightColor", "hex" },
+  { "animation.popFrom", "PopFrom", "int" },
+  { "animation.popPeak", "PopPeak", "int" },
+  { "animation.popPeakAt", "PopPeakAt", "int" },
 }
 
 local SPLIT_FIELDS = { MaxChars = true, MaxLines = true, MaxWords = true, MaxSeconds = true }
@@ -165,6 +168,14 @@ function M.run(resolve, fu)
     return ui:HGroup({ Weight = 0 }, children)
   end
   local function heading(t) return ui:Label({ Text = "<b>" .. t .. "</b>", Weight = 0 }) end
+  local function pct(id, min, max, tip)
+    return ui:SpinBox({ ID = id, Minimum = min, Maximum = max, Suffix = "%", Weight = WF, ToolTip = tip })
+  end
+  local POP_FROM_TIP = "Pop: size the caption starts at, as a percent of its final size"
+  local POP_PEAK_TIP = "Pop: how big it overshoots before settling (100% = no overshoot)"
+  local POP_AT_TIP = "Pop: when the overshoot peaks, as a percent of the In frames"
+  local CUSTOM_TIP = "Keyframe a Text+ on the timeline (Title tab in the Inspector: size, position, rotation, opacity, anything), select it and press this. "
+    .. "Keys in the first half of the clip become the In animation, keys in the second half the Out animation. Set In or Out to custom to use them; Frames stretches them."
   local GAP_TIP = "Gaps between captions shorter than this (seconds) are closed so text doesn't blink off"
   local HOLD_TIP = "Seconds a caption stays up after its last word"
 
@@ -197,6 +208,13 @@ function M.run(resolve, fu)
     srow({ SL("Words"), combo("Mode"), SL("Highlight"), hex("HighlightColor") }),
     srow({ SL("In"), combo("InStyle"), SL("Frames"), int("InFrames", 0, 60) }),
     srow({ SL("Out"), combo("OutStyle"), SL("Frames"), int("OutFrames", 0, 60) }),
+    srow({ SL("Pop start", POP_FROM_TIP), pct("PopFrom", 5, 100, POP_FROM_TIP), SL("Pop peak", POP_PEAK_TIP), pct("PopPeak", 100, 250, POP_PEAK_TIP),
+      SL("Peak at", POP_AT_TIP), pct("PopPeakAt", 5, 95, POP_AT_TIP) }),
+    ui:HGroup({ Weight = 0 }, {
+      SL("Custom", CUSTOM_TIP),
+      ui:Button({ ID = "CaptureAnim", Text = "From selected Text+", Weight = WF, ToolTip = CUSTOM_TIP }),
+      ui:Label({ ID = "AnimInfo", Text = "", Weight = WL * 3 + WF * 2, ToolTip = CUSTOM_TIP }),
+    }),
     ui:Label({ ID = "CapturedInfo", Text = "", WordWrap = true, Weight = 0 }),
     ui:VGap(0, 1),
   })
@@ -278,7 +296,10 @@ function M.run(resolve, fu)
   fillCombo(itm.Language, LANGUAGES)
   itm.Language.CurrentIndex = indexOf(LANGUAGES, settings.language) - 1
   for _, f in ipairs(FIELDS) do
-    if f[3] == "choice" then fillCombo(itm[f[2]], f[4], f[2] == "Mode" and presets.MODE_LABELS or nil) end
+    if f[3] == "choice" then
+      local labels = f[2] == "Mode" and presets.MODE_LABELS or (f[2] == "InStyle" or f[2] == "OutStyle") and presets.STYLE_LABELS or nil
+      fillCombo(itm[f[2]], f[4], labels)
+    end
   end
   fillCombo(itm.Font, families)
 
@@ -315,6 +336,18 @@ function M.run(resolve, fu)
 
   local loading = false
   local setSwatchLater
+
+  local function showCustom(p)
+    local c = p.animation.custom
+    if not c then
+      itm.AnimInfo.Text = "none captured yet"
+      return
+    end
+    local ids = {}
+    for id in pairs(c.inputs or {}) do ids[#ids + 1] = id end
+    table.sort(ids)
+    itm.AnimInfo.Text = string.format("in %d frames, out %d frames: %s", c.inLen or 0, c.outLen or 0, table.concat(ids, ", "))
+  end
   local function presetToForm(p)
     loading = true
     itm.PresetName.Text = p.name
@@ -337,6 +370,7 @@ function M.run(resolve, fu)
       and "This preset uses a Text+ you styled in Resolve: its font, colours, effects and keyframes come from that clip, so the look fields above are ignored. Layout and the word modes still apply."
       or ""
     itm.Delete.Enabled = not p.builtin
+    showCustom(p)
     loading = false
   end
 
@@ -816,10 +850,16 @@ function M.run(resolve, fu)
     end
   end
 
-  -- Apply what pipeline.reconcile found: drop lines whose clips were deleted
-  -- and report moves and trims (already pinned and refitted).
+  -- Apply what pipeline.reconcile found: drop lines whose clips were deleted,
+  -- add captions for clips made by hand, and report moves and trims (already
+  -- pinned and refitted).
+  local notText = {}
   local function timelineChanged(tl, res)
-    if #res.deleted == 0 and #res.changed == 0 and #res.cleared == 0 then return false end
+    local found = {}
+    for _, f in ipairs(res.found or {}) do
+      if not notText[f.id] then found[#found + 1] = f end
+    end
+    if #res.deleted == 0 and #res.changed == 0 and #res.cleared == 0 and #found == 0 then return false end
     previewCache = {}
     local msgs = {}
     if #res.deleted > 0 then
@@ -842,6 +882,16 @@ function M.run(resolve, fu)
         end
         setEditorText(table.concat(kept, "\n"))
         msgs[#msgs + 1] = string.format("Removed %d caption%s you deleted on the timeline from the list.", n, n == 1 and "" or "s")
+      end
+    end
+    if #found > 0 then
+      local newText, n, noText = pipeline.adopt(state, itm.Editor.PlainText, found)
+      for _, id in ipairs(noText) do notText[id] = true end
+      if n > 0 then
+        setEditorText(newText)
+        msgs[#msgs + 1] = string.format("Added %d caption%s you made on the timeline to the list.", n, n == 1 and "" or "s")
+      elseif #res.deleted == 0 and #res.changed == 0 and #res.cleared == 0 then
+        return false
       end
     end
     if #res.changed > 0 then
@@ -1156,6 +1206,46 @@ function M.run(resolve, fu)
     selectPreset(name)
     persist()
     status("Saved \"" .. name .. "\" from the selected Text+, including its keyframes.")
+  end
+
+  -- Take only the keyframes of a Text+ as the custom in/out animation; the
+  -- look stays as set in this panel.
+  function win.On.CaptureAnim.Clicked()
+    local _, tl = rapi.context(resolve)
+    if not tl then return status("Open a timeline first.") end
+    local name, err = nameForSave()
+    if not name then return status(err .. " The animation is saved into that preset.") end
+    local item
+    for _, it in ipairs(tl:GetSelectedClips() or {}) do
+      if it:GetFusionCompCount() > 0 then item = it break end
+    end
+    item = item or tl:GetCurrentVideoItem()
+    local comp, tool
+    if item then comp, tool = rapi.clipText(item) end
+    if not tool then return status("Select a Text+ clip on the timeline that you keyframed in the Inspector.") end
+    local origin = (comp:GetAttrs() or {}).COMPN_GlobalStart or 0
+    local custom = style.captureAnimation(tool, origin, item:GetDuration())
+    if not custom then
+      return status("That Text+ has no keyframes. Animate it in the Inspector's Title tab (keyframes on the Video tab can't be read by scripts), then try again.")
+    end
+    local before = util.copy(current)
+    formToPreset(current)
+    current.name = name
+    current.builtin = nil
+    current.animation.custom = custom
+    if custom.inLen > 0 then
+      current.animation.inStyle, current.animation.inFrames = "custom", custom.inLen
+    end
+    if custom.outLen > 0 then
+      current.animation.outStyle, current.animation.outFrames = "custom", custom.outLen
+    end
+    copyCapturedComp(before, current)
+    presets.save(current)
+    selectPreset(name)
+    persist()
+    if updatePreview then updatePreview() end
+    status(string.format("Saved \"%s\" with the animation from the selected Text+ (in %d frames, out %d frames). Apply to track to use it on your captions.",
+      name, custom.inLen, custom.outLen))
   end
 
   function win.On.Delete.Clicked()
