@@ -7,6 +7,7 @@ local rapi = require("captions.resolve")
 local session = require("captions.session")
 local chunk = require("captions.chunk")
 local preview = require("captions.preview")
+local style = require("captions.style")
 
 local M = {}
 
@@ -78,6 +79,9 @@ local FIELDS = {
   { "animation.highlightColor", "HighlightColor", "hex" },
 }
 
+local PREVIEW_WIDTH = 480
+local PREVIEW_HEIGHT = 270
+
 local SPLIT_FIELDS = { MaxChars = true, MaxLines = true, MaxWords = true, MaxSeconds = true }
 
 local function indexOf(list, value)
@@ -109,7 +113,12 @@ function M.run(resolve, fu)
     return ui:DoubleSpinBox({ ID = id, Minimum = min, Maximum = max, SingleStep = step, Decimals = decimals or 3 })
   end
   local function int(id, min, max) return ui:SpinBox({ ID = id, Minimum = min, Maximum = max }) end
-  local function hex(id) return ui:LineEdit({ ID = id, MaximumSize = { 90, 100 } }) end
+  local function hex(id)
+    return ui:HGroup({ Weight = 0 }, {
+      ui:Button({ ID = id .. "Swatch", Text = "", MinimumSize = { 28, 22 }, MaximumSize = { 28, 22 }, ToolTip = "Pick a colour" }),
+      ui:LineEdit({ ID = id, MaximumSize = { 80, 100 } }),
+    })
+  end
   local function row(...) return ui:HGroup({ Weight = 0 }, { ... }) end
 
   local captionsPage = ui:VGroup({
@@ -122,9 +131,7 @@ function M.run(resolve, fu)
       ui:Label({ ID = "EditorInfo", Text = "" })),
   })
 
-  local stylePage = ui:VGroup({
-    row(ui:CheckBox({ ID = "LivePreview", Text = "Live preview at the playhead" }),
-      ui:Label({ Text = "Puts one caption on a Caption Preview track and updates it as you change anything here or pick a preset. Removed when you close this window.", WordWrap = true, Weight = 1 })),
+  local styleFields = ui:VGroup({
     row(L("Font"), ui:ComboBox({ ID = "Font" }), L("Style", 40), ui:ComboBox({ ID = "FontStyle" })),
     row(L("Size"), dbl("Size", 0.01, 0.5, 0.005), L("Tracking", 60), dbl("Tracking", 0.5, 3, 0.05, 2), L("Height", 50), dbl("PosY", 0, 1, 0.01, 2)),
     row(L("Text colour"), hex("Color"), L("Case", 40), ui:ComboBox({ ID = "Case" }), ui:CheckBox({ ID = "StripPunct", Text = "Strip punctuation" })),
@@ -142,6 +149,20 @@ function M.run(resolve, fu)
     ui:VGap(0, 1),
   })
 
+  local stylePage = ui:HGroup({
+    styleFields,
+    ui:VGroup({ Weight = 0 }, {
+      ui:Label({ ID = "PreviewImage", Text = "", Alignment = { AlignHCenter = true, AlignBottom = true },
+        MinimumSize = { PREVIEW_WIDTH, PREVIEW_HEIGHT }, MaximumSize = { PREVIEW_WIDTH, PREVIEW_HEIGHT } }),
+      ui:Label({ Text = "Outline, shadow and animation aren't drawn here; tick the box below to see them over your footage.", WordWrap = true, Weight = 0,
+        MaximumSize = { PREVIEW_WIDTH, 1000 }, StyleSheet = "color: #888;" }),
+      ui:LineEdit({ ID = "PreviewText", Text = preview.SAMPLE, ToolTip = "Text shown in the preview" }),
+      ui:CheckBox({ ID = "LivePreview", Text = "Also preview on the timeline at the playhead",
+        ToolTip = "Puts one caption on a Caption Preview track at the playhead and keeps it updated, so you can see it over your footage. Removed when you close this window." }),
+      ui:VGap(0, 1),
+    }),
+  })
+
   local setupPage = ui:VGroup({
     ui:Label({ Text = "Accurate timing uses whisper, ffmpeg and the speech model that chaptr installs. They are found automatically; set a path here only if that fails.", WordWrap = true, Weight = 0 }),
     row(L("whisper-cli"), ui:LineEdit({ ID = "WhisperPath" })),
@@ -156,7 +177,7 @@ function M.run(resolve, fu)
   local win = disp:AddWindow({
     ID = "DavinciCaptions",
     WindowTitle = "DaVinci Captions",
-    Geometry = { 200, 120, 820, 760 },
+    Geometry = { 120, 100, 1320, 800 },
   }, ui:VGroup({
     row(L("Subtitles"), ui:ComboBox({ ID = "SubTrack" }), L("Timing", 50), ui:ComboBox({ ID = "Timing" }), ui:Button({ ID = "Load", Text = "Load subtitles" })),
     row(L("Preset"), ui:ComboBox({ ID = "Preset" }), ui:LineEdit({ ID = "PresetName", PlaceholderText = "Preset name" }),
@@ -170,6 +191,15 @@ function M.run(resolve, fu)
   }))
   local timer = ui:Timer({ ID = "Work", Interval = 50, SingleShot = true })
   local previewTimer = ui:Timer({ ID = "Preview", Interval = 150, SingleShot = true })
+  local pollTimer = ui:Timer({ ID = "Poll", Interval = 400 })
+  local poll
+
+  local colourWin = disp:AddWindow({ ID = "CaptionsColour", WindowTitle = "Pick a colour", Geometry = { 400, 300, 420, 240 } }, ui:VGroup({
+    ui:ColorPicker({ ID = "Picker", Color = { R = 1, G = 1, B = 1, A = 1 } }),
+    ui:HGroup({ Weight = 0 }, { ui:HGap(0, 1), ui:Button({ ID = "PickOK", Text = "OK" }), ui:Button({ ID = "PickCancel", Text = "Cancel" }) }),
+  }))
+  local colourItems = colourWin:GetItems()
+  local colourTarget
   local updatePreview
 
   local itm = win:GetItems()
@@ -198,6 +228,8 @@ function M.run(resolve, fu)
   function disp.On.Timeout(ev)
     if ev and ev.who == "Preview" then
       if updatePreview then updatePreview() end
+    elseif ev and ev.who == "Poll" then
+      if poll then poll() end
     elseif not ev or not ev.who or ev.who == "Work" then
       runPending()
     end
@@ -250,6 +282,7 @@ function M.run(resolve, fu)
   end
 
   local loading = false
+  local setSwatchLater
   local function presetToForm(p)
     loading = true
     itm.PresetName.Text = p.name
@@ -262,7 +295,9 @@ function M.run(resolve, fu)
     for _, f in ipairs(FIELDS) do
       local w, v = itm[f[2]], getPath(p, f[1])
       if f[3] == "double" or f[3] == "int" then w.Value = v or 0
-      elseif f[3] == "hex" then w.Text = v or "#FFFFFF"
+      elseif f[3] == "hex" then
+        w.Text = v or "#FFFFFF"
+        if setSwatchLater then setSwatchLater(f[2]) end
       elseif f[3] == "check" then w.Checked = v and true or false
       elseif f[3] == "choice" then w.CurrentIndex = indexOf(f[4], v) - 1 end
     end
@@ -325,6 +360,7 @@ function M.run(resolve, fu)
     saveSettings(settings)
   end
 
+  local playheadCaption
   local function editorInfo()
     if not state then
       itm.EditorInfo.Text = ""
@@ -334,7 +370,8 @@ function M.run(resolve, fu)
     for line in (itm.Editor.PlainText .. "\n"):gmatch("([^\n]*)\n") do
       if line:match("%S") then lines = lines + 1 end
     end
-    itm.EditorInfo.Text = string.format("%d captions, %d words, %s timing", lines, #state.words, state.accurate and "whisper" or "estimated")
+    itm.EditorInfo.Text = string.format("%d captions, %d words, %s timing%s", lines, #state.words, state.accurate and "whisper" or "estimated",
+      playheadCaption and string.format("  |  playhead on caption %d", playheadCaption) or "")
   end
 
   local function regroup()
@@ -361,12 +398,23 @@ function M.run(resolve, fu)
     return previewCache.captions
   end
 
+  local function drawPreview()
+    local sample = text.trim(itm.PreviewText.Text or "")
+    if sample == "" then sample = preview.SAMPLE end
+    local ok, html, sheet = pcall(preview.html, current, sample, PREVIEW_WIDTH, PREVIEW_HEIGHT)
+    if ok then
+      itm.PreviewImage.StyleSheet = sheet
+      itm.PreviewImage.Text = html
+    end
+  end
+
   function updatePreview()
+    formToPreset(current)
+    drawPreview()
     if not itm.LivePreview.Checked then return end
     local project, tl = rapi.context(resolve)
     if not tl then return end
-    formToPreset(current)
-    local ok, err = pcall(function()
+    local ok, err2 = pcall(function()
       local template = assert(rapi.ensureTemplate(project, pipeline.assets().drb))
       local frame = preview.playhead(tl)
       local caption = preview.captionAt(previewCaptions(tl), frame, rapi.fps(tl), current)
@@ -375,11 +423,190 @@ function M.run(resolve, fu)
       restoreMarks()
       if not shown then error(why or "could not style the preview") end
     end)
-    if not ok then status("Preview failed: " .. tostring(err)) end
+    if not ok then status("Preview failed: " .. tostring(err2)) end
   end
 
   local function schedulePreview()
+    formToPreset(current)
+    drawPreview()
     if itm.LivePreview.Checked then previewTimer:Start() end
+  end
+
+  -- colours: swatch buttons open a picker; the hex box stays editable
+  local function hexToRgb(h)
+    local r, g, b = (h or ""):match("^#?(%x%x)(%x%x)(%x%x)$")
+    if not r then return nil end
+    return tonumber(r, 16) / 255, tonumber(g, 16) / 255, tonumber(b, 16) / 255
+  end
+
+  local function setSwatch(id)
+    local h = itm[id].Text or ""
+    if hexToRgb(h) then
+      itm[id .. "Swatch"].StyleSheet = "background-color: " .. (h:sub(1, 1) == "#" and h or "#" .. h) .. "; border: 1px solid #777; border-radius: 3px;"
+    end
+  end
+
+  local COLOUR_IDS = {}
+  for _, f in ipairs(FIELDS) do
+    if f[3] == "hex" then COLOUR_IDS[#COLOUR_IDS + 1] = f[2] end
+  end
+
+  for _, id in ipairs(COLOUR_IDS) do
+    win.On[id .. "Swatch"].Clicked = function()
+      local r, g, b = hexToRgb(itm[id].Text)
+      colourTarget = id
+      colourItems.Picker.Color = { R = r or 1, G = g or 1, B = b or 1, A = 1 }
+      colourWin:Show()
+      colourWin:Raise()
+    end
+  end
+
+  function colourWin.On.PickOK.Clicked()
+    local c = colourItems.Picker.Color or {}
+    local function byte(v) return math.max(0, math.min(255, math.floor((v or 0) * 255 + 0.5))) end
+    if colourTarget then
+      itm[colourTarget].Text = string.format("#%02X%02X%02X", byte(c.R), byte(c.G), byte(c.B))
+      setSwatch(colourTarget)
+    end
+    colourWin:Hide()
+  end
+
+  function colourWin.On.PickCancel.Clicked()
+    colourWin:Hide()
+  end
+
+  function colourWin.On.CaptionsColour.Close()
+    colourWin:Hide()
+  end
+
+  M.setSwatch = setSwatch
+
+  -- Playhead tracking. The editor's TextChanged also fires for changes made
+  -- here, so those are flagged and don't count as the user typing.
+  local lastTyped, settingText = 0, false
+
+  local function editorLines()
+    local lines = {}
+    for line in (itm.Editor.PlainText .. "\n"):gmatch("([^\n]*)\n") do lines[#lines + 1] = line end
+    return lines
+  end
+
+  local function setEditorText(newText)
+    settingText = true
+    itm.Editor.PlainText = newText
+    settingText = false
+    previewCache = {}
+  end
+
+  -- line number of the k-th caption (blank lines don't make captions)
+  local function lineOfCaption(lines, k)
+    local n = 0
+    for i, line in ipairs(lines) do
+      if line:match("%S") then
+        n = n + 1
+        if n == k then return i end
+      end
+    end
+  end
+
+  local function countPlain(hay, needle)
+    local n, pos = 0, 1
+    hay, needle = hay:lower(), needle:lower()
+    while true do
+      local a, b = hay:find(needle, pos, true)
+      if not a then return n end
+      n, pos = n + 1, b + 1
+    end
+  end
+
+  -- Select a whole line using Find, the only cursor control the TextEdit
+  -- exposes: back up to the first line, then step forward over earlier
+  -- copies of the target text.
+  local function selectLine(lines, target)
+    local first
+    for i, line in ipairs(lines) do if line:match("%S") then first = i break end end
+    if not first or not lines[target] then return end
+    local editor = itm.Editor
+    for _ = 1, 50 do
+      if not editor:Find(lines[first], { FindBackward = true }) then break end
+    end
+    if target == first then
+      editor:Find(lines[first])
+      return
+    end
+    editor:Find(lines[first])
+    local between = table.concat(lines, "\n", first + 1, target - 1)
+    for _ = 1, countPlain(between, lines[target]) + 1 do
+      if not editor:Find(lines[target]) then break end
+    end
+  end
+
+  local function sameWords(a, b)
+    local wa, wb = text.words(a or ""), text.words(b or "")
+    if #wa ~= #wb then return false end
+    for i = 1, #wa do
+      if text.key(wa[i]) ~= text.key(wb[i]) then return false end
+    end
+    return true
+  end
+
+  -- Words changed on the caption clip under the playhead (in the Inspector)
+  -- are copied into the matching line of the list.
+  local function syncFromInspector(tl, captions)
+    local item = tl:GetCurrentVideoItem()
+    if not item or item:GetFusionCompCount() == 0 then return end
+    local where = item:GetTrackTypeAndIndex()
+    local trackIndex = type(where) == "table" and where[2]
+    if trackIndex and tl:GetTrackName("video", trackIndex) == preview.TRACK_NAME then return end
+    local comp = item:GetFusionCompByIndex(1)
+    local data = comp and comp:GetData(style.DATA_KEY)
+    if type(data) ~= "table" or not data.text then return end
+    local tool = style.textTool(comp)
+    local now = tool and style.getText(comp, tool)
+    if not now or sameWords(now, data.text) then return end
+    local start = item:GetStart()
+    for k, c in ipairs(captions) do
+      if c.s == start then
+        local lines = editorLines()
+        local i = lineOfCaption(lines, k)
+        if not i or not sameWords(lines[i], data.text) then return end
+        local flat = text.trim((now:gsub("%s+", " ")))
+        lines[i] = flat
+        setEditorText(table.concat(lines, "\n"))
+        data.text = flat
+        comp:SetData(style.DATA_KEY, data)
+        if state then session.save(tl, state.track, state, itm.Editor.PlainText) end
+        editorInfo()
+        playheadCaption = nil
+        status("Updated caption " .. k .. " in the list from the Inspector: " .. flat)
+        return
+      end
+    end
+  end
+
+  function poll()
+    if not state or settingText then return end
+    local _, tl = rapi.context(resolve)
+    if not tl then return end
+    local captions = previewCaptions(tl)
+    if not captions or #captions == 0 then return end
+    local typing = os.time() - lastTyped < 2
+    if not typing then pcall(syncFromInspector, tl, previewCaptions(tl)) end
+    local frame = preview.playhead(tl)
+    local lo, hi, k = 1, #captions, nil
+    while lo <= hi do
+      local mid = math.floor((lo + hi) / 2)
+      if captions[mid].s <= frame then k, lo = mid, mid + 1 else hi = mid - 1 end
+    end
+    if k and frame >= captions[k].e then k = nil end
+    if k == playheadCaption then return end
+    playheadCaption = k
+    editorInfo()
+    if k and not typing then
+      local lines = editorLines()
+      local i = lineOfCaption(lines, k)
+      if i then pcall(selectLine, lines, i) end
+    end
   end
 
   local function removePreview()
@@ -406,6 +633,7 @@ function M.run(resolve, fu)
       or f[3] == "check" and "Clicked"
       or "CurrentIndexChanged"
     win.On[id][event] = function()
+      if f[3] == "hex" then setSwatch(id) end
       if loading then return end
       formToPreset(current)
       layoutChanged(id)
@@ -536,8 +764,10 @@ function M.run(resolve, fu)
   end
 
   function win.On.Editor.TextChanged()
+    if settingText then return end
+    lastTyped = os.time()
     editorInfo()
-    schedulePreview()
+    if itm.LivePreview.Checked then schedulePreview() end
   end
 
   function win.On.Generate.Clicked()
@@ -656,7 +886,13 @@ function M.run(resolve, fu)
     if not loading then persist() end
   end
 
+  function win.On.PreviewText.TextChanged()
+    schedulePreview()
+  end
+
   function win.On.DavinciCaptions.Close()
+    pollTimer:Stop()
+    colourWin:Hide()
     persist()
     removePreview()
     local _, tl = rapi.context(resolve)
@@ -689,7 +925,13 @@ function M.run(resolve, fu)
   local restored, err = pcall(restore)
   if not restored then status("Could not restore the last session: " .. tostring(err)) end
 
-  M.win, M.itm, M.disp, M.updatePreview = win, itm, disp, updatePreview
+  setSwatchLater = setSwatch
+  for _, id in ipairs(COLOUR_IDS) do setSwatch(id) end
+  schedulePreview()
+  pollTimer:Start()
+
+  M.win, M.itm, M.disp, M.updatePreview, M.poll = win, itm, disp, updatePreview, function() return poll() end
+  M.colourWin, M.colourItems = colourWin, colourItems
   if os.getenv("DAVINCI_CAPTIONS_SMOKE") then return win, itm, disp end
   win:Show()
   disp:RunLoop()

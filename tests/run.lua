@@ -240,5 +240,28 @@ do
   os.execute("rm -rf '" .. dir .. "'")
 end
 
+do
+  local preview = require("captions.preview")
+  local presets = require("captions.presets")
+  local util = require("captions.util")
+  local p = util.merge(presets.defaults, { look = { size = 0.1, color = "#123456", style = "Extrabold", case = "upper" } })
+  local html, sheet = preview.html(p, "a <b> & c", 480, 270)
+  check("preview size scales", html:find("font%-size:24px") ~= nil, html)
+  check("preview weight", html:find("font%-weight:800") ~= nil)
+  check("preview colour and case", html:find("#123456") and html:find(">A<") ~= nil)
+  check("preview escapes", html:find("&lt;B&gt;") and html:find("&amp;") and not html:find("<B>"), html)
+  check("preview sheet", sheet:find("padding%-bottom") ~= nil)
+  p.animation.mode = "highlight"
+  p.animation.highlightColor = "#ABCDEF"
+  local h2 = preview.html(p, "one two three four five", 480, 270)
+  local _, n = h2:gsub("#ABCDEF", "")
+  check("preview highlights one word", n == 1, n)
+  p.layout.maxWords = 2
+  local h3 = preview.html(p, "one two three four", 480, 270)
+  check("preview respects max words", h3:find("TWO") and not h3:find("THREE"), h3)
+  p.look.box = { on = true, color = "#000000", opacity = 1, padding = 0.5, perLine = false }
+  check("preview whole box", preview.html(p, "x", 480, 270):find("<table") ~= nil)
+end
+
 print(string.format("%d/%d passed", count - failures, count))
 os.exit(failures == 0 and 0 or 1)

@@ -38,7 +38,9 @@ How long each caption stays up is set on the Style tab: **Hold after** (seconds 
 
 **Apply to track** brings an existing caption track in line with the Captions list and the current preset. Lines you split, merged or reworded are rebuilt; captions you didn't change are only restyled, so text edited in the Inspector stays. With In/Out set it only touches that range.
 
-**Live preview** (Style tab) puts one caption on a Caption Preview track at the playhead and updates it as you change settings or switch presets, so you see the real result in the viewer. It is removed when you close the window.
+**Preview** (Style tab) shows your sample text in the current style as you change settings or switch presets: font, size, colour, case, position, box and the highlighted word. Outline, shadow and animation aren't drawn there; tick **Also preview on the timeline** to put one real caption on a Caption Preview track at the playhead and see it over your footage. That track is removed when you close the window. Colour swatches open a colour picker; the hex box next to each still works.
+
+**Following the playhead:** the caption under the playhead is selected in the Captions list. If you change a caption's words in the Inspector, that line in the list is updated to match, so a later Apply to track keeps it.
 
 Changing Chars per line, Lines, Max words or Max seconds re-splits the Captions list straight away, unless you've edited the list by hand; then it's left alone until you click Re-split captions.
 
