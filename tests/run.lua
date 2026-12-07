@@ -455,12 +455,61 @@ do
   local _, ls6, skip6 = syncOnce(table.concat(ls5, "\n"))
   check("manual: deleted line comes back", ls6[16] == "completely different words" and skip6[16] and #ls6 == 31, ls6[16])
   hand = tracks[2][17]
+  -- an unfollowed track is read as it is: every Text+ becomes a caption
+  do
+    local claimState = { words = { { text = "old", s = 1, e = 2, seg = 1 } } }
+    tracks[7] = {
+      textClip("t2", 500, 560, "second one"),
+      textClip("t1", 100, 190, "yeah, first"),
+      item("vid", 0, 50),
+    }
+    local t1clip = tracks[7][2]
+    t1clip.comp.data = { text = "Yeah, first.", words = { { text = "Yeah,", s = 0, e = 40 }, { text = "first.", s = 40, e = 90 } } }
+    local claimedText, cn = pipeline.claimTrack(tl, claimState, 7)
+    check("claim reads the track in time order", cn == 2 and claimedText == "Yeah, first.\nsecond one", claimedText)
+    check("claim keeps word timing", claimState.words[2].s == 140 and claimState.words[2].seg == "m:t1" and #claimState.words == 4)
+    check("claim records and pins every clip", sync.records(claimState, 7)["t2"].seg == "m:t2" and #claimState.pins == 2
+      and t1clip.comp.data.handMade and t1clip.comp.data.text == "Yeah, first.")
+    local cw, cc = chunk.fromEditorText(claimedText, claimState.words)
+    local built = rapi.buildCaptions(cw, cc, 30, presets.defaults, claimState.pins)
+    check("claimed captions keep clip times", built[1].s == 100 and built[1].e == 190 and built[2].s == 500 and built[2].e == 560,
+      built[1].s .. "-" .. built[1].e .. " " .. built[2].s .. "-" .. built[2].e)
+    check("claim of a track without Text+ does nothing", pipeline.claimTrack(tl, claimState, 8) == nil)
+  end
   -- deleting it drops its words too
+  -- (and its line, found through its words even when the text repeats)
+  local deadId = tracks[2][17]:GetUniqueId()
+  local deadSeg = "m:" .. deadId
+  local withDup = t4:gsub("w20", "completely different words")
   table.remove(tracks[2], 17)
   res = pipeline.reconcile(tl, state)
-  local left = 0
-  for _, w in ipairs(state.words) do if type(w.seg) == "string" then left = left + 1 end end
-  check("deleting hand-made caption drops its words", #res.deleted == 1 and left == 0)
+  check("deleted hand-made clip leaves a tombstone", #res.deleted == 1 and state.tombstones and state.tombstones[1].seg == deadSeg)
+  local dw, dc = chunk.fromEditorText(withDup, state.words)
+  local dcaps = rapi.buildCaptions(dw, dc, 30, presets.defaults, state.pins)
+  local afterDrop, dropped = pipeline.dropTombstones(state, withDup, dcaps, 30)
+  local left, dupKept, ownGone = 0, false, true
+  for _, w in ipairs(state.words) do if w.seg == deadSeg then left = left + 1 end end
+  local ls = {}
+  for line in (afterDrop .. "\n"):gmatch("([^\n]*)\n") do ls[#ls + 1] = line end
+  check("tombstone drops the hand-made line and its words", dropped == 1 and left == 0 and ls[16] == "w16" and ls[20] == "completely different words",
+    dropped .. " " .. left .. " " .. tostring(ls[16]) .. " " .. tostring(ls[20]))
+end
+
+do
+  -- deleted clips: matching their line, and tombstones for ones not found
+  local pipeline = require("captions.pipeline")
+  local caps = {
+    { text = "yeah", s = 100, e = 130, origS = 100, line = 1 },
+    { text = "hello world", s = 200, e = 260, origS = 200, line = 2 },
+    { text = "yeah", s = 900, e = 930, origS = 900, line = 3 },
+  }
+  check("deleted: nearest same text", pipeline.matchDeleted(caps, { key = "yeah", s = 880, e = 910, origS = 880 }, 150) == 3)
+  check("deleted: shifted timing still found", pipeline.matchDeleted(caps, { key = "hello world", s = 260, e = 320, origS = 260 }, 150) == 2)
+  check("deleted: too far is not matched", pipeline.matchDeleted(caps, { key = "yeah", s = 5000, e = 5030, origS = 5000 }, 150) == nil)
+  check("deleted: edited line found by overlap", pipeline.matchDeleted(caps, { key = "hullo world", s = 205, e = 255, origS = 205 }, 150) == 2)
+  local state = { tombstones = { { key = "yeah", s = 905, e = 935, origS = 905 } } }
+  local out, n = pipeline.dropTombstones(state, "yeah\nhello world\n\nyeah", caps, 30)
+  check("tombstone drops its line", n == 1 and out == "yeah\nhello world\n" and state.tombstones == nil, out)
 end
 
 do

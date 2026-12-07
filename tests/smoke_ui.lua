@@ -3,6 +3,7 @@
 --   DAVINCI_CAPTIONS_SMOKE=1 fuscript -l lua tests/smoke_ui.lua <repo>/src
 package.path = arg[1] .. "/?.lua;" .. package.path
 local resolve = bmd.scriptapp("Resolve")
+dofile(arg[1] .. "/../tests/guard.lua")(resolve)
 local fu = resolve:Fusion()
 local ui = require("captions.ui")
 local win, itm = ui.run(resolve, fu)

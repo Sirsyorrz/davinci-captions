@@ -57,6 +57,7 @@ function M.save(timeline, track, state, editor)
     -- track, so timeline edits are still known after a restart
     pins = state.pins,
     clips = state.clips,
+    tombstones = state.tombstones,
   }))
 end
 

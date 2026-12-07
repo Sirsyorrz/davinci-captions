@@ -871,13 +871,21 @@ function M.run(resolve, fu)
       local captions = previewCaptions(tl) or {}
       local lines = editorLines()
       local drop, n = {}, 0
+      local fps = rapi.fps(tl)
+      local taken, capOf = pipeline.liveHandMade(state, itm.Editor.PlainText)
       for _, rec in ipairs(res.deleted) do
+        local avail = {}
         for _, c in ipairs(captions) do
-          if math.abs(c.origS - rec.origS) <= 1 and sync.key(c.text) == rec.key then
-            local i = lineOfCaption(lines, c.line)
-            if i and not drop[i] then drop[i], n = true, n + 1 end
-            break
-          end
+          local i = lineOfCaption(lines, c.line)
+          avail[#avail + 1] = (i and not drop[i] and not taken[c.line]) and c or pipeline.NO_CAPTION
+        end
+        local k = pipeline.findDeleted(avail, rec, capOf, fps)
+        local i = k and lineOfCaption(lines, captions[k].line)
+        if rec.seg then pipeline.dropWords(state, rec.seg) end
+        -- a line not found now (timing not loaded) stays a tombstone for Apply
+        if i then
+          drop[i], n = true, n + 1
+          pipeline.clearTombstone(state, rec)
         end
       end
       if n > 0 then
@@ -1051,7 +1059,7 @@ function M.run(resolve, fu)
       if saved then
         state.words = saved.words or state.words
         state.accurate, state.ranges = saved.accurate, saved.ranges
-        state.pins, state.clips = saved.pins, saved.clips
+        state.pins, state.clips, state.tombstones = saved.pins, saved.clips, saved.tombstones
       end
       -- same subtitles as last time, and whisper (if wanted) already covers
       -- this In/Out: reuse the words and the edited lines
@@ -1154,9 +1162,15 @@ function M.run(resolve, fu)
       saveSession(tl)
       editorInfo()
       local parts = { string.format("Updated V%d: %d restyled", track, r.restyled) }
+      if r.claimed > 0 then
+        parts[#parts + 1] = string.format("this track wasn't followed yet, so its %d Text+ were read into the Captions list as they are", r.claimed)
+      end
       if r.handMade > 0 then
-        parts[#parts + 1] = string.format("%d of your own Text+ left as you made them%s", r.handMade,
+        parts[#parts + 1] = string.format("%d of your own Text+ restyled, text and timing kept%s", r.handMade,
           r.synced > 0 and string.format(" (%d with text synced)", r.synced) or "")
+      end
+      if r.dropped > 0 then
+        parts[#parts + 1] = string.format("%d line%s of clips you deleted removed from the list", r.dropped, r.dropped == 1 and "" or "s")
       end
       if r.removed > 0 or r.added > 0 then
         parts[#parts + 1] = string.format("%d changed captions replaced by %d new ones", r.removed, r.added)
@@ -1300,7 +1314,7 @@ function M.run(resolve, fu)
     state.track = sub
     state.words = saved.words or state.words
     state.accurate, state.ranges = saved.accurate, saved.ranges
-    state.pins, state.clips = saved.pins, saved.clips
+    state.pins, state.clips, state.tombstones = saved.pins, saved.clips, saved.tombstones
     state.split = saved.split
     itm.Editor.PlainText = saved.editor or pipeline.regroup(state, rapi.fps(tl), current)
     editorInfo()

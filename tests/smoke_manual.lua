@@ -1,6 +1,6 @@
--- Text+ clips added or copied by hand on a caption track: they join the
--- Captions list and survive Apply. Then a custom animation captured from a
--- keyframed Text+ is applied to the captions. Runs on a throwaway copy of
+-- Hand-made Text+ on a caption track and deleted caption clips through
+-- several Applies, a preset change and a panel restart, then a custom
+-- animation captured from a keyframed Text+. Runs on a throwaway copy of
 -- the current timeline.
 --   DAVINCI_CAPTIONS_SMOKE=1 fuscript -l lua tests/smoke_manual.lua <repo>/src
 io.stdout:setvbuf("no")
@@ -13,19 +13,22 @@ local original = project:GetCurrentTimeline()
 local rapi = require("captions.resolve")
 local style = require("captions.style")
 local pipeline = require("captions.pipeline")
+local sync = require("captions.sync")
 
 local tl = original:DuplicateTimeline("dc-manual-test")
 project:SetCurrentTimeline(tl)
-for _ = 1, 20 do bmd.wait(0.25) tl:SetMarkInOut(0, 9000) if rapi.markRange(tl) then break end end
+local function mark(to)
+  for _ = 1, 20 do tl:SetMarkInOut(0, to) if rapi.markRange(tl) then return end bmd.wait(0.25) end
+end
+mark(9000)
 
 local function lines(t)
   local out = {}
   for l in (t .. "\n"):gmatch("([^\n]*)\n") do if l:match("%S") then out[#out + 1] = l end end
   return out
 end
-
 local function has(list, s)
-  for _, l in ipairs(list) do if l == s then return true end end
+  for _, l in ipairs(list) do if sync.key(l) == sync.key(s) then return true end end
   return false
 end
 
@@ -42,6 +45,11 @@ local ok, err = pcall(function()
     local s = math.floor(frames / n)
     return string.format("%02d:%02d:%02d:%02d", math.floor(s / 3600), math.floor(s / 60) % 60, s % 60, frames % n)
   end
+  local function look(item)
+    local c = item:GetFusionCompByIndex(1)
+    local t = style.textTool(c)
+    return t:GetInput("Font"), string.format("%.4f", t:GetInput("Size")), (style.getText(c, t):gsub("\n", " / "))
+  end
 
   itm.Timing.CurrentIndex = 1
   fire("Timing", "CurrentIndexChanged")
@@ -50,10 +58,9 @@ local ok, err = pcall(function()
   print("generate:", itm.Status.Text)
   local track = tonumber(itm.Status.Text:match("on V(%d+)"))
   local items = rapi.captionItems(tl, track)
-  local count = #(tl:GetItemListInTrack("video", track) or {})
+  local presetFont = itm.Font.CurrentText
 
-  -- place Text+ clips the way a user would: one fresh, one copy of a
-  -- caption (same tag and text), one copy with its text changed
+  -- own clips: a fresh Text+, a copy of a caption, a copy with new text
   local template = rapi.ensureTemplate(project, pipeline.assets().drb)
   local lastEnd = items[#items].e
   local function addClip(at, len)
@@ -62,9 +69,8 @@ local ok, err = pcall(function()
   end
   local fresh = addClip(lastEnd + 30, 60)
   local fc = fresh:GetFusionCompByIndex(1)
-  style.setText(fc, style.textTool(fc), "made by hand")
   style.textTool(fc):SetInput("Font", "Open Sans")
-  style.textTool(fc):SetInput("Size", 0.09)
+  style.setText(fc, style.textTool(fc), "made by hand")
   local copy = addClip(lastEnd + 120, 60)
   local cc = copy:GetFusionCompByIndex(1)
   cc:SetData(style.DATA_KEY, items[2].data)
@@ -73,41 +79,66 @@ local ok, err = pcall(function()
   local ec = edited:GetFusionCompByIndex(1)
   ec:SetData(style.DATA_KEY, items[3].data)
   style.setText(ec, style.textTool(ec), "copied then edited")
-  print("clips on track", count, "->", #(tl:GetItemListInTrack("video", track) or {}))
-  -- AppendToTimeline cleared the marks; cover the new clips too
-  for _ = 1, 20 do tl:SetMarkInOut(0, lastEnd + 400) if rapi.markRange(tl) then break end bmd.wait(0.25) end
-
-  -- Apply: picks them up first, then must keep all of them
-  fire("Restyle", "Clicked")
-  print("apply:", itm.Status.Text)
-  local list = lines(itm.Editor.PlainText)
-  print("in list: made by hand", has(list, "made by hand"), "| copied then edited", has(list, "copied then edited"))
-  local after = tl:GetItemListInTrack("video", track) or {}
-  local ids = {}
-  for _, it in ipairs(after) do ids[it:GetUniqueId()] = it end
-  print("clips now", #after, "| fresh kept", ids[fresh:GetUniqueId()] ~= nil, "copy kept", ids[copy:GetUniqueId()] ~= nil,
-    "edited kept", ids[edited:GetUniqueId()] ~= nil)
-  local function look(item)
-    local c = item:GetFusionCompByIndex(1)
-    local t = style.textTool(c)
-    return t:GetInput("Font"), t:GetInput("Size"), (style.getText(c, t):gsub("\n", " / "))
+  mark(lastEnd + 400)
+  local function alive(item)
+    for _, it in ipairs(tl:GetItemListInTrack("video", track) or {}) do
+      if it:GetUniqueId() == item:GetUniqueId() then return true end
+    end
+    return false
   end
-  print("fresh after apply (want Open Sans 0.09):", look(fresh), "| at", fresh:GetStart(), "-", fresh:GetEnd())
 
-  -- edit the hand-made line in the list, and the copy in the Inspector
+  fire("Restyle", "Clicked")
+  print("1 apply:", itm.Status.Text)
+  local list = lines(itm.Editor.PlainText)
+  print("  in list:", has(list, "made by hand"), has(list, "copied then edited"), "| kept:", alive(fresh), alive(copy), alive(edited))
+  local f1, s1, t1 = look(fresh)
+  print("  fresh (want " .. presetFont .. ", made by hand):", f1, s1, t1, "| starts at", fresh:GetStart(), "want", lastEnd + 30)
+
+  -- delete captions: one plain, one whose line was edited, and the edited copy
+  local now = rapi.captionItems(tl, track)
+  local plain, rewritten = now[5], now[7]
   local edits = {}
-  for l in (itm.Editor.PlainText .. "\n"):gmatch("([^\n]*)\n") do
-    edits[#edits + 1] = l == "made by hand" and "made by hand then fixed in the list" or l
+  for _, l in ipairs(lines(itm.Editor.PlainText)) do
+    edits[#edits + 1] = sync.key(l) == sync.key(rewritten.data.text) and "a line edited in the list" or l
   end
   itm.Editor.PlainText = table.concat(edits, "\n")
-  style.setText(ec, style.textTool(ec), "copied then edited again")
+  print("  deleting:", plain.data.text, "|", rewritten.data.text, "| copied then edited")
+  tl:DeleteClips({ plain.item, rewritten.item, edited }, false)
   fire("Restyle", "Clicked")
-  print("apply again:", itm.Status.Text, "| clips", #(tl:GetItemListInTrack("video", track) or {}))
-  print("fresh now:", look(fresh))
+  print("2 apply:", itm.Status.Text)
   list = lines(itm.Editor.PlainText)
-  print("list has inspector edit", has(list, "copied then edited again"), "| list keeps list edit", has(list, "made by hand then fixed in the list"))
+  local back = has(list, plain.data.text) or has(list, "a line edited in the list") or has(list, "copied then edited")
+  print("  deleted lines back in list:", back, "| clips", #(tl:GetItemListInTrack("video", track) or {}))
+  local placedBack = false
+  for _, x in ipairs(rapi.captionItems(tl, track)) do
+    local k = sync.key(x.data.text)
+    if k == sync.key(plain.data.text) or k == sync.key("a line edited in the list") or k == sync.key("copied then edited") then placedBack = true end
+  end
+  print("  deleted clips placed again:", placedBack)
 
-  -- custom animation: keyframe the hand-made clip, capture it, apply
+  -- change the preset look: own clips follow it
+  itm.Size.Value = itm.Size.Value + 0.01
+  fire("Size", "ValueChanged")
+  fire("Restyle", "Clicked")
+  print("3 apply after size change:", itm.Status.Text)
+  local f2, s2, t2 = look(fresh)
+  print("  fresh:", f2, s2, t2, "| copy:", look(copy))
+
+  -- panel closed, a clip deleted, panel reopened
+  fire("DavinciCaptions", "Close")
+  local victim = rapi.captionItems(tl, track)[2]
+  print("  closed, deleting:", victim.data.text)
+  tl:DeleteClips({ victim.item }, false)
+  win, itm = ui.run(resolve, fu)
+  for _ = 1, 3 do ui.runPending() end
+  fire("Restyle", "Clicked")
+  print("4 apply after reopen:", itm.Status.Text)
+  list = lines(itm.Editor.PlainText)
+  local count = 0
+  for _, l in ipairs(list) do if sync.key(l) == sync.key(victim.data.text) then count = count + 1 end end
+  print("  copies of that text in list (want 1, the copy clip):", count, "| own clips alive:", alive(fresh), alive(copy))
+
+  -- custom animation from a keyframed Text+
   local comp = fresh:GetFusionCompByIndex(1)
   local tool = style.textTool(comp)
   local origin = (comp:GetAttrs() or {}).COMPN_GlobalStart or 0
@@ -120,19 +151,17 @@ local ok, err = pcall(function()
   tool.AngleY[origin + d - 1] = -90
   tl:SetCurrentTimecode(tc(fresh:GetStart() + 20))
   bmd.wait(0.5)
-  print("item at playhead", tl:GetCurrentVideoItem() and tl:GetCurrentVideoItem():GetUniqueId() == fresh:GetUniqueId())
   itm.PresetName.Text = "Smoke Custom"
   fire("CaptureAnim", "Clicked")
   print("capture:", itm.Status.Text)
-  print("anim info:", itm.AnimInfo.Text, "| in", itm.InStyle.CurrentText, itm.InFrames.Value, "| out", itm.OutStyle.CurrentText, itm.OutFrames.Value)
   fire("Restyle", "Clicked")
-  print("apply custom:", itm.Status.Text)
-  local target = rapi.captionItems(tl, track)[4]
-  local tc4 = target.item:GetFusionCompByIndex(1)
-  local t4 = style.textTool(tc4)
-  local o4 = (tc4:GetAttrs() or {}).COMPN_GlobalStart or 0
-  local d4 = target.item:GetDuration()
-  print("caption 4 AngleY at start", t4:GetInput("AngleY", o4), "middle", t4:GetInput("AngleY", o4 + math.floor(d4 / 2)), "end", t4:GetInput("AngleY", o4 + d4 - 1))
+  print("5 apply custom:", itm.Status.Text)
+  local t4 = rapi.captionItems(tl, track)[4]
+  local c4 = t4.item:GetFusionCompByIndex(1)
+  local x4 = style.textTool(c4)
+  local o4 = (c4:GetAttrs() or {}).COMPN_GlobalStart or 0
+  local d4 = t4.item:GetDuration()
+  print("  caption 4 AngleY", x4:GetInput("AngleY", o4), x4:GetInput("AngleY", o4 + math.floor(d4 / 2)), x4:GetInput("AngleY", o4 + d4 - 1))
   if itm.PresetName.Text == "Smoke Custom" then
     fire("Delete", "Clicked")
     print("delete:", itm.Status.Text)

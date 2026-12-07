@@ -129,13 +129,34 @@ function M.update(resolve, project, timeline, track, state, editorText, preset, 
   local a = M.assets()
   local template, err = rapi.ensureTemplate(project, a.drb)
   if not template then return nil, err end
+  local claimed = 0
+  if not next(sync.records(state, track)) then
+    local fromTrack, n = M.claimTrack(timeline, state, track)
+    if fromTrack then editorText, claimed = fromTrack, n end
+  end
   local skip, synced
   editorText, skip, synced = M.syncManual(timeline, state, editorText)
   local all, range = M.captions(timeline, state, editorText, preset)
-  if not all then return nil, range end
-  local captions = {}
+  if not all then
+    if claimed == 0 then return nil, range end
+    return { editor = editorText, claimed = claimed, synced = synced, handMade = 0, dropped = 0, restyled = 0, added = 0, removed = 0, failed = 0 }
+  end
+  local dropped
+  editorText, dropped = M.dropTombstones(state, editorText, all, rapi.fps(timeline))
+  if dropped > 0 then
+    editorText, skip = M.syncManual(timeline, state, editorText)
+    all, range = M.captions(timeline, state, editorText, preset)
+    if not all then return nil, range end
+  end
+  local captions, manualItems = {}, {}
   for _, c in ipairs(all) do
     if not skip[c.line] then captions[#captions + 1] = c end
+  end
+  local onTrack = rapi.itemIds(timeline, track)
+  for _, it in pairs(skip) do
+    local id = it:GetUniqueId()
+    local inside = not range or (it:GetStart() < range.e and it:GetEnd() > range.s)
+    if onTrack[id] and inside then manualItems[#manualItems + 1] = it end
   end
   resolve:OpenPage("edit")
   local records = sync.records(state, track)
@@ -151,8 +172,10 @@ function M.update(resolve, project, timeline, track, state, editorText, preset, 
   for _, id in ipairs(r.removedIds) do records[id] = nil end
   sync.record(state, track, r.kept)
   sync.record(state, track, r.placed)
-  r.editor, r.synced, r.handMade = editorText, synced, 0
-  for _ in pairs(skip) do r.handMade = r.handMade + 1 end
+  r.editor, r.synced, r.handMade, r.dropped, r.claimed = editorText, synced, 0, dropped, claimed
+  for _, it in ipairs(manualItems) do
+    if rapi.restyleItem(it, preset, a.base) then r.handMade = r.handMade + 1 end
+  end
   return r
 end
 
@@ -201,7 +224,11 @@ function M.reconcile(timeline, state, frame, radius)
         for _, m in ipairs(gone) do
           records[m.id] = nil
           sync.unpin(state, m.rec)
-          if m.rec.seg then M.dropWords(state, m.rec.seg) end
+          -- until its line is removed from the list (a hand-made clip's line
+          -- is found through its words, dropped along with it), Apply must not place
+          -- this caption again (see M.dropTombstones)
+          state.tombstones = state.tombstones or {}
+          state.tombstones[#state.tombstones + 1] = m.rec
           result.deleted[#result.deleted + 1] = m.rec
         end
       end
@@ -390,12 +417,36 @@ local function handMadeCaptions(state, editorText)
   return out
 end
 
+-- Captions (by index) that hold words of a clip the user made that is
+-- still there; a deleted clip's line is never one of these. Also returns
+-- the caption of every hand-made segment, live or deleted.
+function M.liveHandMade(state, editorText)
+  local taken, live = {}, {}
+  if not state.words then return taken, {} end
+  for _, m in ipairs(handMade(state)) do live[m.rec.seg] = true end
+  local capOf = handMadeCaptions(state, editorText)
+  for seg, k in pairs(capOf) do
+    if live[seg] then taken[k] = true end
+  end
+  return taken, capOf
+end
+
+-- The caption a deleted clip's line is: through its words for a clip the
+-- user made, else by text and time (M.matchDeleted). `avail` has taken
+-- captions replaced by M.NO_CAPTION.
+function M.findDeleted(avail, rec, capOf, fps)
+  local k = rec.seg and capOf[rec.seg]
+  if k and avail[k] and avail[k] ~= M.NO_CAPTION then return k end
+  return M.matchDeleted(avail, rec, M.deleteTolerance(rec, fps))
+end
+
 -- Before Apply: hand-made clips stay as the user made them, so their text
 -- is synced instead of restyled. A clip edited in the Inspector updates its
 -- line; a line edited in the list updates the clip's text (nothing else on
 -- it). A line deleted from the list comes back, since the clip is still
--- there. Returns the new editor text, the set of caption indexes that are
--- hand-made (Apply leaves those alone) and how many were synced.
+-- there. Returns the new editor text, the hand-made clip of each caption
+-- index that has one (Apply restyles those instead of placing them) and how
+-- many were synced.
 function M.syncManual(timeline, state, editorText)
   local manual = handMade(state)
   if #manual == 0 then return editorText, {}, 0 end
@@ -427,7 +478,7 @@ function M.syncManual(timeline, state, editorText)
     local k = capOf[m.rec.seg]
     local item = itemFor(m)
     if k and item and lineOf[k] then
-      skip[k] = true
+      skip[k] = item
       local comp, tool, raw = rapi.clipText(item)
       local clipFlat, lineFlat = flatten(raw), flatten(lines[lineOf[k]])
       local data = comp and comp:GetData(style.DATA_KEY)
@@ -447,6 +498,129 @@ function M.syncManual(timeline, state, editorText)
     end
   end
   return table.concat(lines, "\n"), skip, synced
+end
+
+-- Stands in for a caption already matched, so indexes stay the same.
+M.NO_CAPTION = { text = "", s = -1e9, e = -1e9 }
+
+function M.clearTombstone(state, rec)
+  for i, t in ipairs(state.tombstones or {}) do
+    if t == rec then
+      table.remove(state.tombstones, i)
+      return
+    end
+  end
+end
+
+-- Index of the caption that best matches a deleted clip's record: same
+-- words, nearest in time, within `tolerance` frames; failing that, the one
+-- overlapping it most (at least half). nil if none.
+function M.matchDeleted(captions, rec, tolerance)
+  local best, bestD
+  for i, c in ipairs(captions) do
+    if sync.key(c.text) == rec.key then
+      local d = math.min(math.abs((c.origS or c.s) - rec.origS), math.abs(c.s - rec.s))
+      if d <= tolerance and (not bestD or d < bestD) then best, bestD = i, d end
+    end
+  end
+  if best then return best end
+  -- its line was edited: take the caption covering most of the clip's time
+  local bestO = 0
+  for i, c in ipairs(captions) do
+    local o = math.min(c.e, rec.e) - math.max(c.s, rec.s)
+    if o > bestO and o * 2 >= math.min(c.e - c.s, rec.e - rec.s) then best, bestO = i, o end
+  end
+  return best
+end
+
+-- Tolerance for matching a deleted clip to its line: its own length or
+-- 5 seconds, whichever is longer (timing can shift after loading again).
+function M.deleteTolerance(rec, fps)
+  return math.max(rec.e - rec.s, math.floor(5 * fps))
+end
+
+-- Deleted clips whose line couldn't be found when they were deleted are
+-- kept as tombstones; Apply drops a matching line instead of placing it
+-- again. Returns the new editor text and how many lines were dropped.
+function M.dropTombstones(state, editorText, captions, fps)
+  local tombs = state.tombstones
+  if not tombs or #tombs == 0 then return editorText, 0 end
+  local lines = splitLines(editorText)
+  local lineOf = M.captionLines(lines)
+  local taken, capOf = M.liveHandMade(state, editorText)
+  local drop, n, used = {}, 0, {}
+  for _, rec in ipairs(tombs) do
+    local avail = {}
+    for i, c in ipairs(captions) do
+      avail[#avail + 1] = (used[i] or taken[c.line or i]) and M.NO_CAPTION or c
+    end
+    local k = M.findDeleted(avail, rec, capOf, fps)
+    if rec.seg then M.dropWords(state, rec.seg) end
+    if k and lineOf[captions[k].line or k] then
+      used[k] = true
+      drop[lineOf[captions[k].line or k]] = true
+      n = n + 1
+    end
+  end
+  state.tombstones = nil
+  if n == 0 then return editorText, 0 end
+  local kept = {}
+  for i, line in ipairs(lines) do
+    if not drop[i] then kept[#kept + 1] = line end
+  end
+  return table.concat(kept, "\n"), n
+end
+
+-- A track Apply hasn't placed clips on (made before clips were recorded,
+-- restored from a backup, or the session was lost): the timeline is the
+-- truth. Every Text+ on it becomes a caption in the list, in time order,
+-- with the timing it has, and is kept, restyled and synced like a clip the
+-- user made. Nothing on the track is replaced or removed. Returns the new
+-- editor text and the number of captions, or nil if the track has no Text+.
+function M.claimTrack(timeline, state, track)
+  local items = timeline:GetItemListInTrack("video", track) or {}
+  table.sort(items, function(a, b) return a:GetStart() < b:GetStart() end)
+  local entries = {}
+  for _, item in ipairs(items) do
+    local comp, _, raw = rapi.clipText(item)
+    local shown = flatten(raw)
+    if shown ~= "" then
+      local data = comp:GetData(style.DATA_KEY)
+      data = type(data) == "table" and data or {}
+      local same = data.text and sync.key(data.text) == sync.key(shown)
+      local line = same and text.trim(data.text:gsub("%s+", " ")) or shown
+      local s, e = item:GetStart(), item:GetEnd()
+      local words
+      if same and type(data.words) == "table" and #data.words == #text.words(shown) then
+        words = {}
+        for _, w in ipairs(data.words) do
+          words[#words + 1] = { text = w.text, s = math.max(s, s + w.s), e = math.min(e, s + w.e) }
+        end
+      else
+        words = spreadWords(shown, s, e)
+      end
+      entries[#entries + 1] = { item = item, id = item:GetUniqueId(), s = s, e = e, line = line, words = words, data = data, comp = comp }
+    end
+  end
+  if #entries == 0 then return nil end
+  state.words, state.pins, state.tombstones = {}, {}, nil
+  state.clips = state.clips or {}
+  state.clips[tostring(track)] = {}
+  local lines = {}
+  for _, x in ipairs(entries) do
+    local seg = "m:" .. x.id
+    for _, w in ipairs(x.words) do state.words[#state.words + 1] = { text = w.text, s = w.s, e = w.e, seg = seg } end
+    lines[#lines + 1] = x.line
+    local rel = {}
+    for _, w in ipairs(x.words) do rel[#rel + 1] = { text = w.text, s = w.s - x.s, e = w.e - x.s } end
+    local d = x.data
+    d.text, d.words, d.origS, d.handMade = x.line, rel, x.s, true
+    d.start, d.dur = x.s, x.e - x.s
+    x.comp:SetData(style.DATA_KEY, d)
+    sync.record(state, track, { { id = x.id, s = x.s, e = x.e, origS = x.s, key = sync.key(x.line), seg = seg } })
+    sync.pin(state, sync.records(state, track)[x.id], x.s, x.e)
+  end
+  return table.concat(lines, "\n"), #entries
 end
 
 return M

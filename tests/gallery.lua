@@ -13,6 +13,7 @@ local rapi = require("captions.resolve")
 local util = require("captions.util")
 
 local resolve = bmd.scriptapp("Resolve")
+dofile(arg[1] .. "/../tests/guard.lua")(resolve)
 local project, timeline = rapi.context(resolve)
 local state = pipeline.load(timeline, 1)
 print(pipeline.accurate(resolve, project, timeline, state, whisper.locate(), "en", nil))
