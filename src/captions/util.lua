@@ -50,7 +50,13 @@ end
 -- command whose first token is quoted needs one more pair around everything.
 function M.run(cmdline)
   cmdline = cmdline .. (M.windows and " >nul 2>&1" or " >/dev/null 2>&1")
-  if M.windows then cmdline = '"' .. cmdline .. '"' end
+  if M.windows then
+    cmdline = '"' .. cmdline .. '"'
+  else
+    -- Resolve runs scripts with its own libs first on LD_LIBRARY_PATH (and
+    -- DYLD_* on macOS); system ffmpeg then loads Resolve's old glib and dies
+    cmdline = "env -u LD_LIBRARY_PATH -u LD_PRELOAD -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH " .. cmdline
+  end
   local a, b, c = os.execute(cmdline)
   if type(a) == "number" then return a == 0 end
   return a == true or (a and c == 0)
