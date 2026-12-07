@@ -1,0 +1,132 @@
+package.path = "src/?.lua;" .. package.path
+
+local text = require("captions.text")
+local timing = require("captions.timing")
+local chunk = require("captions.chunk")
+
+local failures, count = 0, 0
+local function check(name, cond, detail)
+  count = count + 1
+  if not cond then
+    failures = failures + 1
+    print("FAIL " .. name .. (detail and (": " .. tostring(detail)) or ""))
+  end
+end
+
+local FPS = 30
+
+check("key strips punctuation", text.key("Don't!") == "dont")
+check("syllables", text.syllables("beginning") == 3 and text.syllables("the") == 1, text.syllables("beginning"))
+check("weak word", text.isWeak("the") and not text.isWeak("the.") and not text.isWeak("health"))
+check("sentence end", text.endsSentence("well?") and text.endsSentence('"done."') and not text.endsSentence("..."))
+
+do
+  local w = timing.estimate({ { text = "Hello there, general Kenobi.", s = 0, e = 60 } })
+  check("estimate count", #w == 4)
+  check("estimate spans segment", w[1].s == 0 and math.abs(w[4].e - 60) < 1e-6)
+  check("estimate monotonic", w[2].s >= w[1].e - 1e-6 and w[3].s >= w[2].e - 1e-6)
+end
+
+do
+  local csv = 'start,end,text\n0,0,""\n0,2000," *laughs*"\n1000,1000," This"\n1000,1000," is"\n1000,2000," it"\n2500,3000," Okay, ""fine"""\n'
+  local w = timing.parseWhisperCsv(csv, FPS, 100)
+  check("csv drops tags and blanks", #w == 4, #w)
+  check("csv offset", math.abs(w[1].s - 130) < 1e-6, w[1].s)
+  check("zero-length repaired", w[1].e > w[1].s and w[2].e > w[2].s and math.abs(w[3].e - 160) < 1e-6)
+  check("csv quotes", w[4].text == 'Okay, "fine"', w[4].text)
+end
+
+do
+  local a = { { text = "so" }, { text = "I" }, { text = "transcribed" }, { text = "this" }, { text = "video" } }
+  local b = { { text = "So," }, { text = "um" }, { text = "I" }, { text = "transcribe" }, { text = "this" }, { text = "vid" } }
+  local map = timing.align(a, b)
+  check("align exact", map[1] == 1 and map[2] == 3 and map[4] == 5)
+  check("align similar", map[3] == 4)
+  check("align no false match", map[5] == nil)
+end
+
+-- Resolve's own subtitles break on a character count, not on meaning. Rebuild
+-- that situation from real whisper output and check the regrouping.
+local function readFile(p)
+  local f = io.open(p, "r")
+  if not f then return nil end
+  local s = f:read("*a")
+  f:close()
+  return s
+end
+
+local function parseSrt(srt)
+  local out = {}
+  local function sec(h, m, s, ms) return ((tonumber(h) * 60 + tonumber(m)) * 60 + tonumber(s)) + tonumber(ms) / 1000 end
+  for block in (srt:gsub("\r", "") .. "\n\n"):gmatch("(.-)\n\n+") do
+    local a, b, c, d, e, f, g, h, rest = block:match("(%d+):(%d+):(%d+)[,.](%d+)%s*%-%->%s*(%d+):(%d+):(%d+)[,.](%d+)[^\n]*\n(.*)")
+    if a then
+      out[#out + 1] = { text = text.trim(rest:gsub("\n", " ")), s = sec(a, b, c, d) * FPS, e = sec(e, f, g, h) * FPS }
+    end
+  end
+  return out
+end
+
+-- Resolve's own subtitles break on a character count, not on meaning; the
+-- fixture SRT reproduces that with whisper -ml 42. words.csv is whisper's
+-- per-word output for the same audio, which has no punctuation.
+local csv, srt = readFile("tests/fixtures/words.csv"), readFile("tests/fixtures/subs.srt")
+if csv and srt then
+  local timed = timing.parseWhisperCsv(csv, FPS, 0)
+  local segments = parseSrt(srt)
+
+  local est = timing.estimate(segments)
+  local retimed = timing.retime(est, timed, FPS)
+  local matched, drift = 0, 0
+  for _, w in ipairs(retimed) do
+    if w.matched then matched = matched + 1 end
+  end
+  for i, w in ipairs(retimed) do
+    drift = math.max(drift, math.abs(w.s - est[i].s))
+  end
+  check("retime matches nearly all", matched >= #est * 0.9, matched .. "/" .. #est)
+  check("retime keeps resolve text", retimed[1].text == est[1].text)
+  check("retime stays near segment", drift < 5 * FPS, drift / FPS)
+  for i = 2, #retimed do
+    if retimed[i].s < retimed[i - 1].s then check("retime monotonic", false, i) break end
+  end
+
+  local caps = chunk.segment(retimed, FPS, {})
+  local placed = chunk.place(retimed, caps, FPS, {})
+  local weakEnds = 0
+  for i, c in ipairs(placed) do
+    local ws = text.words(c.text)
+    if i < #placed and text.isWeak(ws[#ws]) then weakEnds = weakEnds + 1 end
+    check("caption fits", #c.text <= 84, c.text)
+    check("caption ordered", c.e > c.s and (i == 1 or c.s >= placed[i - 1].e), i)
+  end
+  check("no weak caption endings", weakEnds == 0, weakEnds)
+
+  local editor = chunk.toEditorText(retimed, caps)
+  local edited = editor:gsub("\n", " ", 1):gsub("terabyte", "petabyte")
+  local words2, caps2 = chunk.fromEditorText(edited, retimed)
+  check("edit merges first two captions", #caps2 == #caps - 1, #caps2 .. " vs " .. #caps)
+  local changed
+  for _, w in ipairs(words2) do if w.text == "petabyte" then changed = w end end
+  check("edited word gets a time", changed and changed.s and changed.e >= changed.s)
+  check("unchanged word keeps time", words2[#words2].s == retimed[#retimed].s)
+
+  if os.getenv("SHOW") then
+    print(("-"):rep(60) .. " resolve-style")
+    for _, s in ipairs(segments) do print(s.text) end
+    print(("-"):rep(60) .. " regrouped")
+    for _, c in ipairs(placed) do
+      print(string.format("%6.2f-%6.2f  %s", c.s / FPS, c.e / FPS, chunk.lineBreak(c.text, 42, 2):gsub("\n", " / ")))
+    end
+  end
+end
+
+do
+  local broken = chunk.lineBreak("this is a fairly long caption that needs two lines", 30, 2)
+  local top, bottom = broken:match("^(.-)\n(.*)$")
+  check("line break splits", top and #top <= 30 and #bottom <= 30 and math.abs(#top - #bottom) < 10, broken)
+  check("line break avoids weak end", top and not text.isWeak(text.words(top)[#text.words(top)]), broken)
+end
+
+print(string.format("%d/%d passed", count - failures, count))
+os.exit(failures == 0 and 0 or 1)
