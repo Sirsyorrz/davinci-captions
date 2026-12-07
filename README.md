@@ -38,6 +38,10 @@ How long each caption stays up is set on the Style tab: **Hold after** (seconds 
 
 **Apply to track** brings an existing caption track in line with the Captions list and the current preset. Captions whose text you didn't change stay exactly where they are on the timeline (including any you moved or trimmed) and are only restyled, so text edited in the Inspector stays too. Lines you split, merged or reworded are rebuilt and fitted around them. With In/Out set it only touches that range.
 
+**Apply to selected** restyles only the Text+ clips you've selected on the timeline (click, Ctrl+click for more) with the current preset, keeping their text and timing. The Captions list isn't changed. Handy for trying a look on a few captions, or giving some lines a different preset.
+
+**Track colour:** each caption track gets its own clip colour when it's generated, and the box next to the Update track shows and changes it (every clip on that track, straight away). Resolve doesn't let scripts set the track header colour itself, so the clips carry it.
+
 **Preview on the timeline at the playhead** (top of the Style tab) puts one caption on a Caption Preview track at the playhead and updates it as you change settings or switch presets. The track is removed when you close the window. Each colour has a swatch that opens a colour picker: drag in the square for saturation and brightness, pick the hue on the bar under it, or type hex or RGB. Basic colours and your recent picks sit below. The hex box next to the swatch works too.
 
 **The list follows the timeline:**

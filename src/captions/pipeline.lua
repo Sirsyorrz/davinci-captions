@@ -120,6 +120,7 @@ function M.generate(resolve, project, timeline, state, editorText, preset, onPro
   resolve:OpenPage("edit")
   local track, failed, placed = rapi.place(project, timeline, template, captions, preset, a.base, onProgress)
   if not track then return nil, failed end
+  rapi.colourTrack(timeline, track, rapi.freeColour(timeline, track))
   sync.record(state, track, placed)
   return track, failed, #captions
 end
@@ -173,6 +174,9 @@ function M.update(resolve, project, timeline, track, state, editorText, preset, 
   sync.record(state, track, r.kept)
   sync.record(state, track, r.placed)
   r.editor, r.synced, r.handMade, r.dropped, r.claimed = editorText, synced, 0, dropped, claimed
+  -- new clips take the track's colour
+  local colour = rapi.trackColour(timeline, track)
+  if colour then rapi.colourTrack(timeline, track, colour) end
   for _, it in ipairs(manualItems) do
     if rapi.restyleItem(it, preset, a.base) then r.handMade = r.handMade + 1 end
   end
@@ -621,6 +625,32 @@ function M.claimTrack(timeline, state, track)
     sync.pin(state, sync.records(state, track)[x.id], x.s, x.e)
   end
   return table.concat(lines, "\n"), #entries
+end
+
+-- Restyle only the given clips (the ones selected on the timeline) with
+-- the preset, keeping their text and timing. A Text+ this tool didn't make
+-- is tagged first, its words spread over it. The list isn't touched; clips
+-- on a followed track are picked up there as usual. Returns how many were
+-- restyled and how many selected clips aren't Text+.
+function M.applySelected(items, preset)
+  local a = M.assets()
+  local done, skipped = 0, 0
+  for _, item in ipairs(items) do
+    local comp, _, raw = rapi.clipText(item)
+    local shown = flatten(raw)
+    if not comp or shown == "" then
+      skipped = skipped + 1
+    else
+      local data = comp:GetData(style.DATA_KEY)
+      if type(data) ~= "table" or type(data.words) ~= "table" then
+        local rel = {}
+        for _, w in ipairs(spreadWords(shown, 0, item:GetDuration())) do rel[#rel + 1] = w end
+        rapi.adoptItem(item, shown, rel)
+      end
+      if rapi.restyleItem(item, preset, a.base) then done = done + 1 else skipped = skipped + 1 end
+    end
+  end
+  return done, skipped
 end
 
 return M

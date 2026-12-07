@@ -241,8 +241,12 @@ function M.run(resolve, fu)
     ui:TabBar({ ID = "Tabs", Weight = 0 }),
     ui:Stack({ ID = "Pages" }, { captionsPage, stylePage, setupPage }),
     row(ui:Button({ ID = "Generate", Text = "Generate captions", MinimumSize = { 160, 28 } }), ui:HGap(20),
-      L("Update", 50), ui:ComboBox({ ID = "RestyleTrack" }), ui:Button({ ID = "Restyle", Text = "Apply to track",
-        ToolTip = "Make the captions on this track match the Captions list and the current preset. Lines you split, merged or reworded are rebuilt; unchanged captions are only restyled, keeping text you edited in the Inspector. Limited to In/Out when set." })),
+      L("Update", 50), ui:ComboBox({ ID = "RestyleTrack" }),
+      ui:ComboBox({ ID = "TrackColour", ToolTip = "Colour of the clips on this caption track (Resolve doesn't let scripts set the track header colour, so every clip on the track gets it). Changes straight away." }),
+      ui:Button({ ID = "Restyle", Text = "Apply to track",
+        ToolTip = "Make the captions on this track match the Captions list and the current preset. Lines you split, merged or reworded are rebuilt; unchanged captions are only restyled, keeping text you edited in the Inspector. Limited to In/Out when set." }),
+      ui:Button({ ID = "RestyleSelected", Text = "Apply to selected",
+        ToolTip = "Restyle only the Text+ clips selected on the timeline with the current preset, keeping their text and timing. The Captions list isn't changed." })),
     ui:Label({ ID = "Status", Text = "", WordWrap = true, Weight = 0 }),
   }))
   local timer = ui:Timer({ ID = "Work", Interval = 50, SingleShot = true })
@@ -308,6 +312,24 @@ function M.run(resolve, fu)
     return tl
   end
 
+  local showingColour = false
+  local function selectedTrack()
+    return tonumber((itm.RestyleTrack.CurrentText or ""):match("^V(%d+)"))
+  end
+
+  local function showTrackColour()
+    local tl = timeline()
+    local track = selectedTrack()
+    local colour = tl and track and rapi.trackColour(tl, track) or "None"
+    showingColour = true
+    if itm.TrackColour:Count() == 0 then
+      itm.TrackColour:AddItem("None")
+      for _, c in ipairs(rapi.CLIP_COLOURS) do itm.TrackColour:AddItem(c) end
+    end
+    itm.TrackColour.CurrentText = colour
+    showingColour = false
+  end
+
   local function refreshTracks()
     local tl = timeline()
     itm.SubTrack:Clear()
@@ -325,6 +347,7 @@ function M.run(resolve, fu)
       end
     end
     itm.RestyleTrack.CurrentIndex = pick
+    showTrackColour()
   end
 
   local function fillStyles(family, wanted)
@@ -1138,6 +1161,38 @@ function M.run(resolve, fu)
     end)
   end
 
+  function win.On.RestyleTrack.CurrentIndexChanged()
+    showTrackColour()
+  end
+
+  function win.On.TrackColour.CurrentIndexChanged()
+    if showingColour then return end
+    local _, tl = rapi.context(resolve)
+    local track = selectedTrack()
+    if not tl or not track then return end
+    local colour = itm.TrackColour.CurrentText
+    rapi.colourTrack(tl, track, colour ~= "None" and colour or nil)
+    status(colour ~= "None" and string.format("Clips on V%d are now %s.", track, colour) or string.format("Cleared the clip colour on V%d.", track))
+  end
+
+  function win.On.RestyleSelected.Clicked()
+    local _, tl = rapi.context(resolve)
+    if not tl then return status("Open a timeline first.") end
+    local items = tl:GetSelectedClips() or {}
+    if #items == 0 then return status("Select the Text+ captions to restyle on the timeline first (click, or Ctrl+click for several).") end
+    formToPreset(current)
+    persist()
+    later("Restyling the selected captions...", function()
+      local done, skipped = pipeline.applySelected(items, current)
+      status(string.format("Restyled %d selected caption%s with \"%s\", text and timing kept.%s", done, done == 1 and "" or "s", current.name,
+        skipped > 0 and string.format(" %d selected clip%s had no Text+ and %s skipped.", skipped, skipped == 1 and "" or "s", skipped == 1 and "was" or "were") or ""))
+      if state then
+        local ok, res = pcall(pipeline.reconcile, tl, state)
+        if ok then timelineChanged(tl, res) end
+      end
+    end)
+  end
+
   function win.On.Restyle.Clicked()
     local _, tl = rapi.context(resolve)
     if not tl then return status("Open a timeline first.") end
@@ -1336,6 +1391,10 @@ function M.run(resolve, fu)
 
   M.win, M.itm, M.disp, M.updatePreview, M.poll = win, itm, disp, updatePreview, function() return poll() end
   M.colourWin, M.colourItems = colourWin, colourItems
+  M.currentPreset = function()
+    formToPreset(current)
+    return current
+  end
   if os.getenv("DAVINCI_CAPTIONS_SMOKE") then return win, itm, disp end
   win:Show()
   disp:RunLoop()

@@ -537,6 +537,42 @@ function M.update(project, timeline, track, template, captions, preset, baseComp
     placed = placed or {}, kept = kept, removedIds = removedIds }
 end
 
+-- Resolve's clip colours, in the order caption tracks get them. Track
+-- header colours can't be set by scripts, so a caption track's colour is
+-- the clip colour of every clip on it.
+M.CLIP_COLOURS = { "Orange", "Teal", "Pink", "Lime", "Blue", "Yellow", "Purple", "Green",
+  "Apricot", "Navy", "Violet", "Olive", "Tan", "Beige", "Brown", "Chocolate" }
+
+-- The colour of a caption track: that of its first coloured clip, or nil.
+function M.trackColour(timeline, track)
+  for _, it in ipairs(timeline:GetItemListInTrack("video", track) or {}) do
+    local c = it:GetClipColor()
+    if c and c ~= "" then return c end
+  end
+end
+
+-- Colour every clip on a track (nil or "" clears it).
+function M.colourTrack(timeline, track, colour)
+  for _, it in ipairs(timeline:GetItemListInTrack("video", track) or {}) do
+    if colour and colour ~= "" then it:SetClipColor(colour) else it:ClearClipColor() end
+  end
+end
+
+-- A colour no other caption track on the timeline uses yet.
+function M.freeColour(timeline, track)
+  local used = {}
+  for _, t in ipairs(M.captionTracks(timeline)) do
+    if t.index ~= track then
+      local c = M.trackColour(timeline, t.index)
+      if c then used[c] = true end
+    end
+  end
+  for _, c in ipairs(M.CLIP_COLOURS) do
+    if not used[c] then return c end
+  end
+  return M.CLIP_COLOURS[((track - 1) % #M.CLIP_COLOURS) + 1]
+end
+
 -- The comp, Text+ and shown text of a clip, or nil if it has no Text+.
 function M.clipText(item)
   if item:GetFusionCompCount() == 0 then return nil end

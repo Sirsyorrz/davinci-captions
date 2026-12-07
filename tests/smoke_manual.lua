@@ -138,6 +138,30 @@ local ok, err = pcall(function()
   for _, l in ipairs(list) do if sync.key(l) == sync.key(victim.data.text) then count = count + 1 end end
   print("  copies of that text in list (want 1, the copy clip):", count, "| own clips alive:", alive(fresh), alive(copy))
 
+  -- track colour and Apply to selected
+  local function midSize(item)
+    local c = item:GetFusionCompByIndex(1)
+    local t = style.textTool(c)
+    local o = (c:GetAttrs() or {}).COMPN_GlobalStart or 0
+    return string.format("%.4f", t:GetInput("Size", o + math.floor(item:GetDuration() / 2)))
+  end
+  print("colour: combo", itm.TrackColour.CurrentText, "| track", rapi.trackColour(tl, track), "| fresh clip", fresh:GetClipColor())
+  itm.TrackColour.CurrentText = "Navy"
+  fire("TrackColour", "CurrentIndexChanged")
+  local allNavy = true
+  for _, it in ipairs(tl:GetItemListInTrack("video", track)) do if it:GetClipColor() ~= "Navy" then allNavy = false end end
+  print("  after picking Navy:", itm.Status.Text, "| every clip Navy", allNavy)
+  fire("RestyleSelected", "Clicked")
+  print("  apply to selected with nothing selected:", itm.Status.Text)
+  local caps = rapi.captionItems(tl, track)
+  local a3, a5 = caps[3].item, caps[5].item
+  print("  sizes before: cap3", midSize(a3), "cap5", midSize(a5), "fresh", midSize(fresh))
+  itm.Size.Value = itm.Size.Value + 0.02
+  fire("Size", "ValueChanged")
+  local done, skipped = pipeline.applySelected({ a3, fresh }, ui.currentPreset())
+  print("  apply to selected {cap3, fresh}:", done, skipped)
+  print("  sizes after: cap3", midSize(a3), "cap5 (unselected)", midSize(a5), "fresh", midSize(fresh), "| fresh text", (select(3, look(fresh))))
+
   -- custom animation from a keyframed Text+
   local comp = fresh:GetFusionCompByIndex(1)
   local tool = style.textTool(comp)
