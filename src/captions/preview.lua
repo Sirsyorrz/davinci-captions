@@ -25,20 +25,54 @@ function M.playhead(timeline)
   return timeline:GetStartFrame() + now - start
 end
 
+-- Move the playhead to `frame` (absolute).
+function M.seek(timeline, frame)
+  local fps = rapi.fps(timeline)
+  local n = math.floor(fps + 0.5)
+  local start = tcFrames(timeline:GetStartTimecode(), fps) or 0
+  local t = start + frame - timeline:GetStartFrame()
+  local secs = math.floor(t / n)
+  return timeline:SetCurrentTimecode(string.format("%02d:%02d:%02d:%02d",
+    math.floor(secs / 3600), math.floor(secs / 60) % 60, secs % 60, t % n))
+end
+
+-- The preview clip's span, if there is one.
+function M.span(timeline)
+  local track = M.track(timeline)
+  local item = track and (timeline:GetItemListInTrack("video", track) or {})[1]
+  if item then return item:GetStart(), item:GetEnd() end
+end
+
+-- On a caption's first frames it is still animating in (often invisible),
+-- so while settings change the playhead sits in the middle of it. Only
+-- moved when it's in the in or out animation, so the user can still park
+-- it anywhere in between.
+function M.centre(timeline, caption, preset)
+  local frame = M.playhead(timeline)
+  local a = preset.animation or {}
+  local inF = a.inStyle ~= "none" and (a.inFrames or 0) or 0
+  local outF = a.outStyle ~= "none" and (a.outFrames or 0) or 0
+  if frame >= caption.s + inF and frame < caption.e - outF then return false end
+  return M.seek(timeline, caption.s + math.floor((caption.e - caption.s) / 2))
+end
+
 function M.track(timeline)
   for i = timeline:GetTrackCount("video"), 1, -1 do
     if timeline:GetTrackName("video", i) == M.TRACK_NAME then return i end
   end
 end
 
--- The caption under the playhead from the captions list, else a sample line.
-function M.captionAt(captions, frame, fps, preset)
+-- The caption under the playhead from the captions list, else a sample line
+-- (kept where the preview already is when the playhead is on it).
+function M.captionAt(captions, frame, fps, preset, shown)
   for _, c in ipairs(captions or {}) do
     if c.s <= frame and frame < c.e then return c end
   end
   local len = math.floor(3.5 * fps)
-  local words = timing.estimate({ { text = M.SAMPLE, s = frame, e = frame + len - math.floor(0.3 * fps) } })
-  local c = { text = M.SAMPLE, s = frame, e = frame + len, words = words }
+  local s = frame
+  if shown and shown.s <= frame and frame < shown.e and shown.e - shown.s == len then s = shown.s end
+  local words = timing.estimate({ { text = M.SAMPLE, s = s, e = s + len - math.floor(0.3 * fps) } })
+  local c = { text = M.SAMPLE, s = s, e = s + len, words = words }
   local display = style.displayText(c.text, preset.look)
   c.display = chunk.lineBreak(display, preset.layout.maxCharsPerLine, preset.layout.maxLines)
   return c

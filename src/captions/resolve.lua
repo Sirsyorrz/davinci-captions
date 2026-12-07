@@ -130,8 +130,9 @@ function M.renderAudio(resolve, project, dir, range, onTick)
   os.remove(path)
   project:DeleteRenderPreset(RESTORE_PRESET)
   local saved = project:SaveAsNewRenderPreset(RESTORE_PRESET)
+  -- loading the preset back doesn't restore the format and codec
+  local before = project:GetCurrentRenderFormatAndCodec() or {}
   local ok, result, failure = pcall(function()
-    project:SetCurrentRenderFormatAndCodec("mov", "ProRes422LT")
     project:SetRenderSettings({
       SelectAllFrames = range == nil,
       MarkIn = range and range.s or nil,
@@ -143,10 +144,10 @@ function M.renderAudio(resolve, project, dir, range, onTick)
       AudioCodec = "lpcm",
       AudioBitDepth = 16,
     })
-    local status = M.render(resolve, project, onTick)
-    if not status then return nil, "Resolve would not queue the audio render" end
+    local status, tried = M.render(resolve, project, onTick)
+    if not status then return nil, "Resolve would not queue the audio render (" .. tried .. ")" end
     if status.JobStatus ~= "Complete" or not util.exists(path) then
-      return nil, "Audio render failed: " .. tostring(status.Error or status.JobStatus)
+      return nil, "Audio render failed: " .. tostring(status.Error or status.JobStatus) .. " (tried " .. tried .. ")"
     end
     return path
   end)
@@ -154,6 +155,7 @@ function M.renderAudio(resolve, project, dir, range, onTick)
     project:LoadRenderPreset(RESTORE_PRESET)
     project:DeleteRenderPreset(RESTORE_PRESET)
   end
+  if before.format and before.codec then project:SetCurrentRenderFormatAndCodec(before.format, before.codec) end
   -- marks set while the Deliver page is open don't stick
   resolve:OpenPage(page ~= "deliver" and page or "edit")
   restoreMarks()
@@ -161,16 +163,28 @@ function M.renderAudio(resolve, project, dir, range, onTick)
   return result, failure
 end
 
+-- Audio-only QuickTime; the video codec only has to be one this Resolve
+-- can encode (ProRes isn't on every Windows install). Wave can't be picked
+-- from scripts.
+local AUDIO_CODECS = { "ProRes422LT", "DNxHRSQ", "MPEG4", "ProRes422LT" }
+
 -- The first render after Resolve starts (and sometimes after a format
 -- change) never leaves "Ready": StartRendering returns but nothing runs, and
--- starting the same job again doesn't help. A fresh job does.
+-- starting the same job again doesn't help. A fresh job does, so each try
+-- is a new job, with the next codec in case this one can't be encoded.
 function M.render(resolve, project, onTick)
   local DONE = { Complete = true, Failed = true, Cancelled = true }
   resolve:OpenPage("deliver")
   local status
-  for _ = 1, 4 do
+  local tried = {}
+  for _, codec in ipairs(AUDIO_CODECS) do
+    if project:SetCurrentRenderFormatAndCodec("mov", codec) then
+      tried[#tried + 1] = codec
+    else
+      tried[#tried + 1] = codec .. " unavailable"
+    end
     local job = project:AddRenderJob()
-    if not job or job == "" then return nil end
+    if not job or job == "" then return nil, table.concat(tried, ", ") end
     project:StartRendering({ job }, false)
     local idle = 0
     while true do
@@ -179,16 +193,17 @@ function M.render(resolve, project, onTick)
       if onTick then onTick(status) end
       if status.JobStatus == "Ready" and not project:IsRenderingInProgress() then
         idle = idle + 1
-        if idle >= 12 then break end
+        if idle >= 40 then break end
       else
         idle = 0
       end
       bmd.wait(0.25)
     end
     project:DeleteRenderJob(job)
-    if DONE[status.JobStatus] then return status end
+    tried[#tried] = tried[#tried] .. ": " .. tostring(status.JobStatus)
+    if status.JobStatus == "Complete" then return status, table.concat(tried, ", ") end
   end
-  return status
+  return status, table.concat(tried, ", ")
 end
 
 -- Everything a caption clip needs: frame range, displayed text, word times.

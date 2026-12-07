@@ -497,11 +497,13 @@ function M.run(resolve, fu)
     local ok, err = pcall(function()
       local template = assert(rapi.ensureTemplate(project, pipeline.assets().drb))
       local frame = preview.playhead(tl)
-      local caption = preview.captionAt(previewCaptions(tl), frame, rapi.fps(tl), current)
+      local ps, pe = preview.span(tl)
+      local caption = preview.captionAt(previewCaptions(tl), frame, rapi.fps(tl), current, ps and { s = ps, e = pe })
       local restoreMarks = rapi.saveMarks(tl)
       local shown, why = preview.show(project, tl, template, caption, current, pipeline.assets().base)
       restoreMarks()
       if not shown then error(why or "could not style the preview") end
+      preview.centre(tl, caption, current)
     end)
     if not ok then status("Preview failed: " .. tostring(err)) end
   end
