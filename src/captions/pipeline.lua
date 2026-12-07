@@ -94,10 +94,15 @@ function M.regroup(state, fps, preset)
 end
 
 -- The captions the editor text describes, limited to In/Out when set.
-function M.captions(timeline, state, editorText, preset)
+function M.allCaptions(timeline, state, editorText, preset)
   local words, caps = chunk.fromEditorText(editorText, state.words)
-  if #caps == 0 then return nil, "There are no captions to place" end
-  local captions = rapi.buildCaptions(words, caps, rapi.fps(timeline), preset, state.pins)
+  if #caps == 0 then return {} end
+  return rapi.buildCaptions(words, caps, rapi.fps(timeline), preset, state.pins)
+end
+
+function M.captions(timeline, state, editorText, preset)
+  local captions = M.allCaptions(timeline, state, editorText, preset)
+  if #captions == 0 then return nil, "There are no captions to place" end
   local range = rapi.markRange(timeline)
   if range then
     local inside = {}
@@ -125,34 +130,71 @@ function M.generate(resolve, project, timeline, state, editorText, preset, onPro
   return track, failed, #captions
 end
 
+-- Tagged caption clips on `track` that nothing records (records lost, or
+-- placed by an older version) and match one of `captions` (same words,
+-- overlapping time) are recorded as placed by this tool, so Apply keeps
+-- them instead of placing a second copy beside them. Returns the ids taken.
+function M.reclaim(timeline, state, track, captions, dryRun)
+  local recorded = {}
+  for _, recs in pairs(state.clips or {}) do
+    for id in pairs(recs) do recorded[id] = true end
+  end
+  local byKey = {}
+  for _, c in ipairs(captions) do
+    local k = sync.key(c.text)
+    byKey[k] = byKey[k] or {}
+    table.insert(byKey[k], c)
+  end
+  local taken, reclaimed, stale = {}, {}, 0
+  for _, it in ipairs(timeline:GetItemListInTrack("video", track) or {}) do
+    local id = it:GetUniqueId()
+    if not recorded[id] and it:GetFusionCompCount() > 0 then
+      local data = it:GetFusionCompByIndex(1):GetData(style.DATA_KEY)
+      if type(data) == "table" and data.text and not data.handMade then
+        local s, e = it:GetStart(), it:GetEnd()
+        local list = byKey[sync.key(data.text)] or {}
+        for n, c in ipairs(list) do
+          if c.s < e and c.e > s then
+            reclaimed[#reclaimed + 1] = { id = id, s = s, e = e, origS = c.origS or c.s, key = sync.key(c.text) }
+            taken[id] = true
+            table.remove(list, n)
+            break
+          end
+        end
+        if not taken[id] then stale = stale + 1 end
+      end
+    end
+  end
+  if #reclaimed > 0 and not dryRun then sync.record(state, track, reclaimed) end
+  return taken, #reclaimed, stale
+end
+
 -- Bring an existing caption track in line with the editor text and preset.
 function M.update(resolve, project, timeline, track, state, editorText, preset, onProgress)
   local a = M.assets()
   local template, err = rapi.ensureTemplate(project, a.drb)
   if not template then return nil, err end
+  -- a track this tool isn't following (records lost, an older version, a
+  -- restored timeline): its clips that match a caption are taken back, any
+  -- other Text+ joins the list as the user's own. The list is never replaced.
   local claimed = 0
-  local following = false
-  for _, recs in pairs(state.clips or {}) do
-    if next(recs) then following = true end
-  end
   if not next(sync.records(state, track)) then
-    if not following then
-      -- read every caption track, not just this one, so captions on other
-      -- tracks (multiple speakers) stay in the list
-      local tracks = M.captionTrackList(timeline)
-      local listed = false
-      for _, t in ipairs(tracks) do if t == track then listed = true end end
-      if not listed then tracks[#tracks + 1] = track end
-      local fromTracks, n = M.readTracks(timeline, state, tracks)
-      if fromTracks then editorText, claimed = fromTracks, n end
-    else
-      -- other tracks are followed: add this one's Text+ to the list
-      local found = {}
-      for _, it in ipairs(timeline:GetItemListInTrack("video", track) or {}) do
-        found[#found + 1] = { item = it, id = it:GetUniqueId(), s = it:GetStart(), e = it:GetEnd(), track = track }
-      end
-      editorText, claimed = M.adopt(state, editorText, found)
+    local all = M.allCaptions(timeline, state, editorText, preset)
+    local _, matched, stale = M.reclaim(timeline, state, track, all, true)
+    -- mostly captions from a different version of the list: adding the
+    -- list's captions around them would make a second, overlapping set
+    if stale > 10 and stale > matched then
+      return nil, string.format("V%d has %d captions made from a different version of the Captions list (only %d match it), so nothing was changed. "
+        .. "To work on what's on that track, click Read from timeline on the Captions tab first; to use the list, apply it to an empty track or Generate.",
+        track, stale + matched, matched)
     end
+    local taken = M.reclaim(timeline, state, track, all)
+    local leftover = {}
+    for _, it in ipairs(timeline:GetItemListInTrack("video", track) or {}) do
+      local id = it:GetUniqueId()
+      if not taken[id] then leftover[#leftover + 1] = { item = it, id = id, s = it:GetStart(), e = it:GetEnd(), track = track } end
+    end
+    editorText, claimed = M.adopt(state, editorText, leftover)
   end
   local skip, synced
   editorText, skip, synced = M.syncManual(timeline, state, editorText)
@@ -196,6 +238,7 @@ function M.update(resolve, project, timeline, track, state, editorText, preset, 
     local inside = not range or (it:GetStart() < range.e and it:GetEnd() > range.s)
     if onTrack[id] and inside then manualItems[#manualItems + 1] = it end
   end
+  M.reclaim(timeline, state, track, captions)
   resolve:OpenPage("edit")
   local records = sync.records(state, track)
   local owned
@@ -758,7 +801,86 @@ function M.readTracks(timeline, state, tracks)
     sync.record(state, x.track, { { id = x.id, s = x.s, e = x.e, origS = x.s, key = sync.key(x.line), seg = seg } })
     sync.pin(state, sync.records(state, x.track)[x.id], x.s, x.e)
   end
+  M.sortWords(state.words)
   return table.concat(lines, "\n"), #entries
+end
+
+-- Words in time order; equal starts keep their order.
+function M.sortWords(words)
+  for i, w in ipairs(words) do w._i = i end
+  table.sort(words, function(a, b)
+    if a.s ~= b.s then return a.s < b.s end
+    return a._i < b._i
+  end)
+  for _, w in ipairs(words) do w._i = nil end
+end
+
+-- Own captions (string segs) worth keeping when the list is rebuilt from
+-- the subtitles: their clip still exists (`alive(seg)`), and they aren't a
+-- subtitle caption read back from the timeline, i.e. most of their words
+-- aren't subtitle words at the same time. Returns a set of segs to drop.
+function M.staleOwn(fresh, own, alive, fps)
+  local groups, order = {}, {}
+  for _, w in ipairs(own) do
+    if not groups[w.seg] then groups[w.seg] = {} order[#order + 1] = w.seg end
+    table.insert(groups[w.seg], w)
+  end
+  local slack = fps or 30
+  local drop = {}
+  for _, seg in ipairs(order) do
+    local ws = groups[seg]
+    if not alive(seg) then
+      drop[seg] = true
+    else
+      local s, e = ws[1].s - slack, ws[#ws].e + slack
+      local near = {}
+      for _, f in ipairs(fresh) do
+        if f.e >= s and f.s <= e then
+          local k = sync.key(f.text)
+          near[k] = (near[k] or 0) + 1
+        end
+      end
+      local hits = 0
+      for _, w in ipairs(ws) do
+        local k = sync.key(w.text)
+        if (near[k] or 0) > 0 then hits, near[k] = hits + 1, near[k] - 1 end
+      end
+      if hits >= 0.6 * #ws then drop[seg] = true end
+    end
+  end
+  return drop
+end
+
+-- Words for a fresh load: the saved words of every subtitle the session
+-- still has (they carry whisper timing), the freshly read ones for any it
+-- lost, and the words of captions the user made. Returns the words and how
+-- many subtitles had to be filled in.
+function M.mergeWords(fresh, saved)
+  local savedBySeg, own = {}, {}
+  for _, w in ipairs(saved or {}) do
+    if type(w.seg) == "string" then
+      own[#own + 1] = w
+    elseif w.seg then
+      savedBySeg[w.seg] = savedBySeg[w.seg] or {}
+      table.insert(savedBySeg[w.seg], w)
+    end
+  end
+  local out, filled, done = {}, 0, {}
+  for _, w in ipairs(fresh) do
+    local from = savedBySeg[w.seg]
+    if from then
+      if not done[w.seg] then
+        for _, sw in ipairs(from) do out[#out + 1] = sw end
+        done[w.seg] = true
+      end
+    else
+      if not done[w.seg] then filled, done[w.seg] = filled + 1, true end
+      out[#out + 1] = w
+    end
+  end
+  for _, w in ipairs(own) do out[#out + 1] = w end
+  M.sortWords(out)
+  return out, filled
 end
 
 -- Restyle only the given clips (the ones selected on the timeline) with

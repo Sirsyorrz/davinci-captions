@@ -24,7 +24,8 @@ end
 function M.subtitleTracks(timeline)
   local out = {}
   for i = 1, timeline:GetTrackCount("subtitle") do
-    out[#out + 1] = { index = i, name = timeline:GetTrackName("subtitle", i) or ("Subtitle " .. i) }
+    out[#out + 1] = { index = i, name = timeline:GetTrackName("subtitle", i) or ("Subtitle " .. i),
+      count = #(timeline:GetItemListInTrack("subtitle", i) or {}) }
   end
   return out
 end

@@ -332,24 +332,45 @@ function M.run(resolve, fu)
     showingColour = false
   end
 
-  local function refreshTracks()
+  -- Refilled when tracks change: Create Subtitles from Audio puts new
+  -- subtitles on a new subtitle track, which the list has to show (and pick,
+  -- when the one selected is empty).
+  local trackShape
+  local function refreshTracks(selectV)
     local tl = timeline()
+    local oldSub = itm.SubTrack:Count() > 0 and itm.SubTrack.CurrentIndex + 1 or nil
+    local oldV = selectV or selectedTrack()
     itm.SubTrack:Clear()
     itm.RestyleTrack:Clear()
+    trackShape = nil
     if not tl then return end
-    for _, t in ipairs(rapi.subtitleTracks(tl)) do itm.SubTrack:AddItem(t.index .. ": " .. t.name) end
-    local tracks = rapi.captionTracks(tl)
-    local pick = 0
-    local n = 0
-    for _, t in ipairs(tracks) do
+    local subs = rapi.subtitleTracks(tl)
+    local subPick, firstFull
+    for i, t in ipairs(subs) do
+      itm.SubTrack:AddItem(string.format("%d: %s (%s)", t.index, t.name, t.count == 0 and "empty" or t.count))
+      if t.index == oldSub and t.count > 0 then subPick = i end
+      if not firstFull and t.count > 0 then firstFull = i end
+    end
+    subPick = subPick or firstFull or (oldSub and oldSub <= #subs and oldSub) or 1
+    if #subs > 0 then itm.SubTrack.CurrentIndex = subPick - 1 end
+    local pick, n = 0, 0
+    for _, t in ipairs(rapi.captionTracks(tl)) do
       if t.name ~= preview.TRACK_NAME then
         itm.RestyleTrack:AddItem("V" .. t.index .. ": " .. t.name)
-        if t.name == rapi.TRACK_NAME then pick = n end
+        if t.index == oldV then pick = n elseif not oldV and t.name == rapi.TRACK_NAME then pick = n end
         n = n + 1
       end
     end
     itm.RestyleTrack.CurrentIndex = pick
     showTrackColour()
+  end
+
+  -- Track counts, names and subtitle counts, to notice when they change.
+  local function shapeOf(tl)
+    local parts = { tl:GetUniqueId(), tl:GetTrackCount("video") }
+    for i = 1, tl:GetTrackCount("video") do parts[#parts + 1] = tl:GetTrackName("video", i) end
+    for _, t in ipairs(rapi.subtitleTracks(tl)) do parts[#parts + 1] = t.name .. "=" .. t.count end
+    return table.concat(parts, "|")
   end
 
   local function fillStyles(family, wanted)
@@ -954,10 +975,18 @@ function M.run(resolve, fu)
     if ok then timelineChanged(tl, res) end
   end
 
+  local lastShapeCheck = 0
   function poll()
-    if not state or settingText or pending then return end
+    if settingText or pending then return end
     local _, tl = rapi.context(resolve)
     if not tl then return end
+    if os.time() - lastShapeCheck >= 3 then
+      lastShapeCheck = os.time()
+      local shape = shapeOf(tl)
+      if trackShape and shape ~= trackShape then refreshTracks() end
+      trackShape = shape
+    end
+    if not state then return end
     local typing = os.time() - lastTyped < 2
     local frame = preview.playhead(tl)
     if not typing and state.clips and next(state.clips) then
@@ -1055,11 +1084,18 @@ function M.run(resolve, fu)
   function win.On.Load.Clicked()
     local project, tl = rapi.context(resolve)
     if not tl then return status("Open a timeline first.") end
+    local wanted = itm.SubTrack.CurrentIndex + 1
+    refreshTracks()
     local sub = itm.SubTrack.CurrentIndex + 1
     if sub < 1 or tl:GetTrackCount("subtitle") < sub then
       return status("This timeline has no subtitle track. Use Timeline > Create Subtitles from Audio first.")
     end
+    if #(tl:GetItemListInTrack("subtitle", sub) or {}) == 0 then
+      return status(string.format("Subtitle track %d is empty and no other subtitle track has subtitles. Use Timeline > Create Subtitles from Audio first.", sub))
+    end
+    local switched = sub ~= wanted and string.format("Subtitle track %d is empty, so subtitle track %d was loaded instead. ", wanted, sub) or ""
     persist()
+    local status = function(msg) return status(switched .. msg) end
     later("Reading subtitles...", function()
       state = pipeline.load(tl, sub)
       state.track = sub
@@ -1084,9 +1120,48 @@ function M.run(resolve, fu)
       end
       local range = pipeline.range(tl)
       if saved then
-        state.words = saved.words or state.words
+        local subtitles = #state.segments
+        local fresh = state.words
+        local filled
+        state.words, filled = pipeline.mergeWords(state.words, saved.words)
         state.accurate, state.ranges = saved.accurate, saved.ranges
         state.pins, state.clips, state.tombstones = saved.pins, saved.clips, saved.tombstones
+        -- the saved session had lost most of the subtitles (an older version
+        -- replaced them with the timeline's clips): start the list over from
+        -- the subtitles, keeping captions made by hand
+        if filled > 0 and filled * 5 > subtitles then
+          local live = {}
+          for t = 1, tl:GetTrackCount("video") do
+            for _, it in ipairs(tl:GetItemListInTrack("video", t) or {}) do live[it:GetUniqueId()] = true end
+          end
+          local segClip = {}
+          for _, recs in pairs(state.clips or {}) do
+            for id, rec in pairs(recs) do
+              if rec.seg then segClip[rec.seg] = id end
+            end
+          end
+          local own = {}
+          for _, w in ipairs(state.words) do if type(w.seg) == "string" then own[#own + 1] = w end end
+          local drop = pipeline.staleOwn(fresh, own, function(seg) return segClip[seg] and live[segClip[seg]] end, rapi.fps(tl))
+          local keep = {}
+          for _, w in ipairs(state.words) do if not drop[w.seg] then keep[#keep + 1] = w end end
+          state.words = keep
+          -- dropped captions' clips are no longer followed; Apply takes them
+          -- back if they match the new list
+          for _, recs in pairs(state.clips or {}) do
+            for id, rec in pairs(recs) do
+              if rec.seg and drop[rec.seg] then recs[id] = nil end
+            end
+          end
+          for key, recs in pairs(state.clips or {}) do if not next(recs) then state.clips[key] = nil end end
+          state.tombstones = nil
+          state.split = nil
+          regroup()
+          session.save(tl, sub, state, itm.Editor.PlainText)
+          editorInfo()
+          itm.Tabs.CurrentIndex = 0
+          return status(string.format("The saved captions were missing %d of the %d subtitles, so the list was rebuilt from Resolve's subtitles (your own captions are kept). Apply to track places what's missing.", filled, subtitles))
+        end
       end
       -- same subtitles as last time, and whisper (if wanted) already covers
       -- this In/Out: reuse the words and the edited lines
@@ -1123,6 +1198,7 @@ function M.run(resolve, fu)
 
   function win.On.Regroup.Clicked()
     if not state then return status("Load subtitles first.") end
+    state.tombstones = nil
     regroup()
     local _, tl = rapi.context(resolve)
     if tl then session.save(tl, state.track, state, itm.Editor.PlainText) end
@@ -1150,6 +1226,7 @@ function M.run(resolve, fu)
     if not state then return status("Load subtitles first.") end
     itm.Editor.PlainText = chunk.toEditorText(state.words, chunk.bySubtitle(state.words))
     state.split = nil
+    state.tombstones = nil
     editorInfo()
     local _, tl = rapi.context(resolve)
     if tl then session.save(tl, state.track, state, itm.Editor.PlainText) end
@@ -1176,7 +1253,7 @@ function M.run(resolve, fu)
       local track, failed, n = pipeline.generate(resolve, project, tl, state, itm.Editor.PlainText, current)
       if not track then return status("Error: " .. tostring(failed)) end
       saveSession(tl)
-      refreshTracks()
+      refreshTracks(track)
       status(string.format("Placed %d captions on V%d.%s", n, track, failed > 0 and string.format(" %d could not be styled.", failed) or ""))
       schedulePreview()
     end)
@@ -1239,7 +1316,7 @@ function M.run(resolve, fu)
       editorInfo()
       local parts = { string.format("Updated V%d: %d restyled", track, r.restyled) }
       if r.claimed > 0 then
-        parts[#parts + 1] = string.format("this track wasn't followed yet, so the %d caption Text+ on the timeline were read into the Captions list as they are", r.claimed)
+        parts[#parts + 1] = string.format("%d Text+ on this track that weren't in the list were added to it as your own", r.claimed)
       end
       if r.handMade > 0 then
         parts[#parts + 1] = string.format("%d of your own Text+ restyled, text and timing kept%s", r.handMade,

@@ -502,7 +502,9 @@ do
     t1clip.comp.data = { text = "Yeah, first.", words = { { text = "Yeah,", s = 0, e = 40 }, { text = "first.", s = 40, e = 90 } } }
     local claimedText, cn = pipeline.claimTrack(tl, claimState, 7)
     check("claim reads the track in time order", cn == 2 and claimedText == "Yeah, first.\nsecond one", claimedText)
-    check("claim keeps word timing", claimState.words[2].s == 140 and claimState.words[2].seg == "m:t1" and #claimState.words == 4)
+    local firstWord
+    for _, w in ipairs(claimState.words) do if w.text == "first." then firstWord = w end end
+    check("claim keeps word timing", firstWord and firstWord.s == 140 and firstWord.seg == "m:t1" and #claimState.words == 4)
     check("claim records and pins every clip", sync.records(claimState, 7)["t2"].seg == "m:t2" and #claimState.pins == 2
       and t1clip.comp.data.handMade and t1clip.comp.data.text == "Yeah, first.")
     local cw, cc = chunk.fromEditorText(claimedText, claimState.words)
@@ -510,6 +512,11 @@ do
     check("claimed captions keep clip times", built[1].s == 100 and built[1].e == 190 and built[2].s == 500 and built[2].e == 560,
       built[1].s .. "-" .. built[1].e .. " " .. built[2].s .. "-" .. built[2].e)
     check("claim of a track without Text+ does nothing", pipeline.claimTrack(tl, claimState, 8) == nil)
+    local nums, strs = 0, 0
+    for _, w in ipairs(claimState.words) do
+      if type(w.seg) == "string" then strs = strs + 1 else nums = nums + 1 end
+    end
+    check("reading the timeline keeps only the clips' words", nums == 0 and strs == 4, nums .. " " .. strs)
   end
   -- deleting it drops its words too
   -- (and its line, found through its words even when the text repeats)
@@ -545,6 +552,32 @@ do
   local state = { tombstones = { { key = "yeah", s = 905, e = 935, origS = 905 } } }
   local out, n = pipeline.dropTombstones(state, "yeah\nhello world\n\nyeah", caps, 30)
   check("tombstone drops its line", n == 1 and out == "yeah\nhello world\n" and state.tombstones == nil, out)
+end
+
+do
+  -- a session that lost its subtitle words is healed on load
+  local pipeline = require("captions.pipeline")
+  local fresh = {
+    { text = "a", s = 0, e = 10, seg = 1 }, { text = "b", s = 10, e = 20, seg = 1 },
+    { text = "c", s = 30, e = 40, seg = 2 }, { text = "d", s = 50, e = 60, seg = 3 },
+  }
+  local saved = {
+    { text = "a", s = 2, e = 9, seg = 1, matched = true }, { text = "b", s = 11, e = 19, seg = 1, matched = true },
+    { text = "mine", s = 42, e = 48, seg = "m:x" },
+  }
+  local words, filled = pipeline.mergeWords(fresh, saved)
+  local order = {}
+  for _, w in ipairs(words) do order[#order + 1] = w.text .. "@" .. w.s end
+  check("merge keeps saved timing, fills lost subtitles, keeps own words", filled == 2 and table.concat(order, " ") == "a@2 b@11 c@30 mine@42 d@50",
+    filled .. " " .. table.concat(order, " "))
+  local own = {
+    { text = "a", s = 1, e = 9, seg = "m:read" }, { text = "b", s = 10, e = 19, seg = "m:read" },
+    { text = "totally", s = 30, e = 35, seg = "m:mine" }, { text = "new", s = 35, e = 40, seg = "m:mine" },
+    { text = "gone", s = 70, e = 80, seg = "m:deleted" },
+  }
+  local drop = pipeline.staleOwn(fresh, own, function(seg) return seg ~= "m:deleted" end, 5)
+  check("heal drops read-back subtitle captions and deleted clips, keeps real own ones",
+    drop["m:read"] and drop["m:deleted"] and not drop["m:mine"])
 end
 
 do
