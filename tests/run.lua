@@ -128,5 +128,15 @@ do
   check("line break avoids weak end", top and not text.isWeak(text.words(top)[#text.words(top)]), broken)
 end
 
+
+do
+  local style = require("captions.style")
+  local ranges, total = style.wordRanges("Snapdragon 8 Elite, it has a whole\nterabyte of storage", 9)
+  check("ranges skip newline", total == 53, total)
+  check("range line 2", ranges[8].first == 35 and ranges[8].last == 42, ranges[8].first .. "-" .. ranges[8].last)
+  local r2 = style.wordRanges("caf\195\169 ol\195\169", 2)
+  check("ranges count utf8 chars", r2[2].first == 6 and r2[2].last == 8, r2[2].first .. "-" .. r2[2].last)
+end
+
 print(string.format("%d/%d passed", count - failures, count))
 os.exit(failures == 0 and 0 or 1)

@@ -1,0 +1,311 @@
+local util = require("captions.util")
+local text = require("captions.text")
+local chunk = require("captions.chunk")
+local style = require("captions.style")
+local presets = require("captions.presets")
+
+local M = {}
+
+M.BIN = "DaVinci Captions"
+M.TEMPLATE_TYPE = "Fusion Title"
+M.TRACK_NAME = "Captions"
+
+function M.context(resolve)
+  local project = resolve:GetProjectManager():GetCurrentProject()
+  local timeline = project and project:GetCurrentTimeline()
+  return project, timeline
+end
+
+function M.fps(timeline)
+  return tonumber(timeline:GetSetting("timelineFrameRate")) or 30
+end
+
+function M.subtitleTracks(timeline)
+  local out = {}
+  for i = 1, timeline:GetTrackCount("subtitle") do
+    out[#out + 1] = { index = i, name = timeline:GetTrackName("subtitle", i) or ("Subtitle " .. i) }
+  end
+  return out
+end
+
+-- Resolve's transcription puts sound descriptions like "(electronic music)"
+-- or "[laughs]" in as their own subtitles.
+local function isSoundTag(s)
+  return s:match("^%s*[%(%[].*[%)%]]%s*$") ~= nil
+end
+
+function M.readSubtitles(timeline, trackIndex)
+  local segments = {}
+  for _, item in ipairs(timeline:GetItemListInTrack("subtitle", trackIndex) or {}) do
+    local s = text.trim((item:GetName() or ""):gsub("[\r\n]+", " "))
+    s = s:gsub("%s*[%(%[][^%)%]]*[%)%]]%s*", " ")
+    s = text.trim(s)
+    if s ~= "" and not isSoundTag(s) then
+      segments[#segments + 1] = { text = s, s = item:GetStart(), e = item:GetEnd() }
+    end
+  end
+  table.sort(segments, function(a, b) return a.s < b.s end)
+  return segments
+end
+
+local function findTemplate(folder)
+  for _, clip in ipairs(folder:GetClipList() or {}) do
+    if clip:GetClipProperty("Type") == M.TEMPLATE_TYPE then return clip end
+  end
+end
+
+-- The Text+ every caption is cut from. Text+ clips can only be made in the
+-- GUI, so a bin holding one ships with the script and is imported once per
+-- project.
+function M.ensureTemplate(project, drbPath)
+  local pool = project:GetMediaPool()
+  local root = pool:GetRootFolder()
+  for _, folder in ipairs(root:GetSubFolderList() or {}) do
+    if folder:GetName() == M.BIN then
+      local t = findTemplate(folder)
+      if t then return t end
+    end
+  end
+  local current = pool:GetCurrentFolder()
+  pool:SetCurrentFolder(root)
+  local ok = pool:ImportFolderFromFile(drbPath)
+  if current then pool:SetCurrentFolder(current) end
+  if not ok then return nil, "Could not import the caption template bin from " .. drbPath end
+  for _, folder in ipairs(root:GetSubFolderList() or {}) do
+    if folder:GetName() == M.BIN then
+      local t = findTemplate(folder)
+      if t then return t end
+    end
+  end
+  return nil, "The caption template bin imported but has no Text+ in it"
+end
+
+-- Resolve refuses to render anywhere outside its media storage locations.
+function M.renderDir(resolve)
+  local volumes = resolve:GetMediaStorage():GetMountedVolumeList() or {}
+  for _, v in ipairs(volumes) do
+    local dir = util.join(v, "davinci-captions-tmp")
+    util.mkdir(dir)
+    local probe = util.join(dir, ".probe")
+    if util.write(probe, "") then
+      os.remove(probe)
+      return dir
+    end
+  end
+end
+
+local RESTORE_PRESET = "davinci-captions-restore"
+
+-- Renders the timeline's audio and returns the file path. The user's render
+-- settings are stashed in a temporary preset and put back afterwards.
+function M.renderAudio(resolve, project, dir, onTick)
+  local name = "captions-audio"
+  local path = util.join(dir, name .. ".mov")
+  os.remove(path)
+  project:DeleteRenderPreset(RESTORE_PRESET)
+  local saved = project:SaveAsNewRenderPreset(RESTORE_PRESET)
+  local ok, result, failure = pcall(function()
+    project:SetCurrentRenderFormatAndCodec("mov", "ProRes422LT")
+    project:SetRenderSettings({
+      SelectAllFrames = true,
+      TargetDir = dir,
+      CustomName = name,
+      ExportVideo = false,
+      ExportAudio = true,
+      AudioCodec = "lpcm",
+      AudioBitDepth = 16,
+    })
+    local job = project:AddRenderJob()
+    if not job or job == "" then return nil, "Resolve would not queue the audio render" end
+    local status = M.waitForRender(project, job, onTick)
+    project:DeleteRenderJob(job)
+    if status.JobStatus ~= "Complete" or not util.exists(path) then
+      return nil, "Audio render failed: " .. tostring(status.Error or status.JobStatus)
+    end
+    return path
+  end)
+  if saved then
+    project:LoadRenderPreset(RESTORE_PRESET)
+    project:DeleteRenderPreset(RESTORE_PRESET)
+  end
+  if not ok then return nil, tostring(result) end
+  return result, failure
+end
+
+-- StartRendering can return before the job has started, so a plain
+-- IsRenderingInProgress loop may exit at once with the job still "Ready".
+-- Watch the job itself and kick it again if it never gets going.
+function M.waitForRender(project, job, onTick)
+  local DONE = { Complete = true, Failed = true, Cancelled = true }
+  project:StartRendering({ job }, false)
+  local idle, kicks = 0, 0
+  while true do
+    local status = project:GetRenderJobStatus(job) or {}
+    if DONE[status.JobStatus] then return status end
+    if onTick then onTick(status) end
+    if status.JobStatus == "Ready" and not project:IsRenderingInProgress() then
+      idle = idle + 1
+      if idle >= 8 then
+        if kicks >= 3 then return status end
+        kicks, idle = kicks + 1, 0
+        project:StartRendering({ job }, false)
+      end
+    else
+      idle = 0
+    end
+    bmd.wait(0.25)
+  end
+end
+
+-- Everything a caption clip needs: frame range, displayed text, word times.
+function M.buildCaptions(words, captionsIdx, fps, preset)
+  local placed = chunk.place(words, captionsIdx, fps, preset.layout)
+  for _, c in ipairs(placed) do
+    local display = style.displayText(c.text, preset.look)
+    c.display = chunk.lineBreak(display, preset.layout.maxCharsPerLine, preset.layout.maxLines)
+  end
+  return placed
+end
+
+-- Word times are stored relative to the caption start so moving or trimming
+-- the clip afterwards doesn't break a restyle.
+local function captionData(c)
+  local words = {}
+  for _, w in ipairs(c.words) do words[#words + 1] = { text = w.text, s = w.s - c.s, e = w.e - c.s } end
+  return { text = c.text, words = words }
+end
+
+-- Fill one caption clip's comp from the preset. Used for new captions and for
+-- restyling existing ones.
+function M.styleItem(item, c, preset, baseCompPath)
+  local dur = item:GetDuration()
+  local compFile = preset.captured and presets.compPath(preset) or baseCompPath
+  local comp = item:ImportFusionComp(compFile) or item:GetFusionCompByIndex(1)
+  if not comp then return false, "no Fusion comp on caption" end
+  style.reset(comp)
+  local tool = style.textTool(comp)
+  if not tool then return false, "no Text+ in caption comp" end
+
+  if preset.captured then
+    style.retime(comp, preset.refFrames, dur)
+  else
+    style.applyLook(tool, preset.look)
+  end
+  style.setText(comp, tool, c.display)
+
+  local wordTimes = {}
+  for k, w in ipairs(c.words) do wordTimes[k] = w.s - c.s end
+  style.animate(comp, tool, { display = c.display, wordTimes = wordTimes }, preset.animation, preset.look, dur)
+  comp:SetData(style.DATA_KEY, captionData(c))
+  return true
+end
+
+function M.newCaptionTrack(timeline)
+  timeline:AddTrack("video")
+  local index = timeline:GetTrackCount("video")
+  timeline:SetTrackName("video", index, M.TRACK_NAME)
+  return index
+end
+
+function M.place(project, timeline, template, captions, preset, baseCompPath, onProgress)
+  local track = M.newCaptionTrack(timeline)
+  local pool = project:GetMediaPool()
+  local infos = {}
+  for _, c in ipairs(captions) do
+    infos[#infos + 1] = {
+      mediaPoolItem = template,
+      startFrame = 0,
+      endFrame = c.e - c.s,
+      trackIndex = track,
+      recordFrame = c.s,
+    }
+  end
+  local items = pool:AppendToTimeline(infos) or {}
+  if #items == 0 then return nil, "Resolve did not place any captions. Is the timeline locked?" end
+
+  local byStart = {}
+  for _, it in ipairs(items) do
+    local s = it and it:GetStart()
+    if s then byStart[s] = it end
+  end
+  local failed = 0
+  for i, c in ipairs(captions) do
+    local item = byStart[c.s]
+    if item then
+      local ok = M.styleItem(item, c, preset, baseCompPath)
+      if not ok then failed = failed + 1 end
+    else
+      failed = failed + 1
+    end
+    if onProgress then onProgress(i, #captions) end
+  end
+  return track, failed
+end
+
+function M.captionTracks(timeline)
+  local out = {}
+  for i = 1, timeline:GetTrackCount("video") do
+    out[#out + 1] = { index = i, name = timeline:GetTrackName("video", i) or ("Video " .. i) }
+  end
+  return out
+end
+
+-- Re-apply a preset to a track of captions made earlier. Text edited in the
+-- Inspector since then is kept, and its words are matched back to the
+-- recorded timing.
+function M.restyle(timeline, track, preset, baseCompPath, onProgress)
+  local timing = require("captions.timing")
+  local items = timeline:GetItemListInTrack("video", track) or {}
+  local done = 0
+  for i, item in ipairs(items) do
+    local comp = item:GetFusionCompByIndex(1)
+    local data = comp and comp:GetData(style.DATA_KEY)
+    if type(data) == "table" and type(data.words) == "table" then
+      local tool = style.textTool(comp)
+      local current = tool and style.getText(comp, tool) or data.text
+      local flat = text.trim(current:gsub("%s+", " "))
+      local words = {}
+      for k = 1, #data.words do
+        local w = data.words[k]
+        if w then words[#words + 1] = { text = w.text, s = w.s, e = w.e } end
+      end
+      local start, dur = item:GetStart(), item:GetDuration()
+      local edited, fallback = {}, {}
+      for _, w in ipairs(text.words(flat)) do
+        edited[#edited + 1] = { text = w }
+        fallback[#fallback + 1] = { s = start, e = start + dur }
+      end
+      local map = timing.align(edited, words)
+      for k, w in ipairs(edited) do
+        local src = map[k] and words[map[k]]
+        if src then w.s, w.e = start + src.s, start + src.e end
+      end
+      timing.fillGaps(edited, fallback)
+      local c = { text = flat, s = start, e = start + dur, words = edited }
+      local display = style.displayText(flat, preset.look)
+      c.display = chunk.lineBreak(display, preset.layout.maxCharsPerLine, preset.layout.maxLines)
+      if M.styleItem(item, c, preset, baseCompPath) then done = done + 1 end
+    end
+    if onProgress then onProgress(i, #items) end
+  end
+  return done
+end
+
+-- Save the selected caption's comp as the look and animation of a preset.
+function M.capture(item, preset)
+  util.mkdir(presets.dir())
+  local tmp = presets.compPath(preset) .. ".tmp"
+  if not item:ExportFusionComp(tmp, 1) then return false, "Could not export the clip's Fusion comp" end
+  local raw = util.read(tmp)
+  os.remove(tmp)
+  if not raw or not raw:find("TextPlus") then return false, "That clip has no Text+ in it" end
+  util.write(presets.compPath(preset), presets.stripPrefs(raw))
+  local comp = item:GetFusionCompByIndex(1)
+  local tool = comp and style.textTool(comp)
+  if tool then preset.look = style.readLook(tool, preset.look) end
+  preset.captured = true
+  preset.refFrames = item:GetDuration()
+  return true
+end
+
+return M

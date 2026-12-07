@@ -1,0 +1,66 @@
+# DaVinci Captions
+
+Turns DaVinci Resolve's own subtitle track into styled, animated Text+ captions.
+
+Resolve's transcription cuts lines on a character count, so captions often stop mid-phrase ("I'm gonna tell you the" / "specs of a brand new phone"). This script regroups the words into natural captions, lets you edit them, and places one Text+ per caption on a new video track with the preset you pick.
+
+- Regroups on sentence ends, commas and pauses, and avoids ending a caption or line on words like "the", "of" or "my"
+- Word timing from whisper when [chaptr](https://github.com/Sirsyorrz/chaptr) is installed, estimated from syllables otherwise
+- Built-in presets for long-form and short-form, plus your own
+- Per-word modes: words appear as they are spoken, or the spoken word is highlighted
+- Save a Text+ you styled and keyframed in the Inspector as a preset; its animation is stretched to fit every caption
+
+## Requirements
+
+- DaVinci Resolve Studio 21 (the free version does not run script windows)
+- Optional: chaptr, with a speech model downloaded in its settings, for accurate word timing
+
+## Install
+
+**Windows:** download this repo (Code > Download ZIP), unzip it, and double-click `install.bat`.
+
+**Linux / macOS:** run `./install.sh`.
+
+Restart Resolve if it was open. The script is under **Workspace > Scripts > DaVinci Captions**.
+
+## Use
+
+1. Make subtitles: **Timeline > Create Subtitles from Audio**.
+2. Open DaVinci Captions, pick the subtitle track and the timing (Accurate needs chaptr), and click **Load subtitles**.
+3. Edit the captions in the **Captions** tab. One caption per line: move line breaks to merge or split captions, and fix words. Timing follows the words.
+4. Pick a preset (or tweak it in the **Style** tab) and click **Generate captions**. They go on a new video track named Captions.
+
+To change the look later, pick a preset and click **Apply preset to track**. Text you edited in the Inspector since is kept.
+
+## Presets
+
+| Preset | Look |
+|---|---|
+| YouTube Clean | White, black outline, fade |
+| YouTube Boxed | Dark box behind each line |
+| Soft Shadow | Soft drop shadow, slow fade |
+| Pop In | Heavy text that pops in |
+| Word Reveal | Words appear as they are spoken |
+| Karaoke Highlight | Spoken word turns yellow |
+| Typewriter | Types on, boxed |
+| Short-Form Punch | 1 to 3 big uppercase words, spoken word in green |
+
+**Your own presets:** change anything in the Style tab, type a name and click **Save**.
+
+**From a Text+ you styled:** put a Text+ on the timeline, style it and keyframe it in the Inspector's **Title** tab (keyframes in the Video tab, like Zoom or Position, live on the clip and can't be copied). Select it, type a preset name and click **Use selected Text+**. Keyframes in the first half of the clip stay tied to the start of each caption, the rest to the end, so an intro and outro animation fit captions of any length.
+
+Presets are stored in `%APPDATA%\davinci-captions\presets` on Windows and `~/.local/share/davinci-captions/presets` on Linux; copy the files to share them.
+
+## Notes
+
+- Accurate timing renders the timeline audio into a `davinci-captions-tmp` folder on your first Media Storage location (Resolve only renders inside Media Storage), runs whisper on it, then deletes it. Your render settings are put back afterwards.
+- The first run in a project imports a small bin, **DaVinci Captions**, holding the Text+ every caption is made from. Leave it in the Media Pool.
+- Sound tags like "(music)" in the subtitles are skipped.
+
+## Development
+
+```
+luajit tests/run.lua                      # regrouping, timing and alignment
+```
+
+`tests/live.lua`, `tests/gallery.lua` and `tests/smoke_ui.lua` drive a running Resolve through `fuscript` (Preferences > System > General > External scripting using: Local).
