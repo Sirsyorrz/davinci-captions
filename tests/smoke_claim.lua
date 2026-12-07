@@ -43,8 +43,18 @@ local ok, err = pcall(function()
     win.On[id][event]({})
     for _ = 1, 3 do ui.runPending() end
   end
+  -- a second speaker's caption on its own track
+  local pipeline = require("captions.pipeline")
+  tl:AddTrack("video")
+  local pov = tl:GetTrackCount("video")
+  local template = rapi.ensureTemplate(project, pipeline.assets().drb)
+  local povClip = mp:AppendToTimeline({ { mediaPoolItem = template, startFrame = 0, endFrame = 60, trackIndex = pov, recordFrame = tl:GetStartFrame() + 200 } })[1]
+  local pc = povClip:GetFusionCompByIndex(1)
+  style.setText(pc, style.textTool(pc), "second speaker line")
+  pc:SetData(style.DATA_KEY, { text = "second speaker line", words = {}, origS = povClip:GetStart() })
+  for _ = 1, 20 do bmd.wait(0.25) tl:ClearMarkInOut() if not rapi.markRange(tl) then break end end
   local before = snapshot()
-  print("track", track, "clips", #before)
+  print("track", track, "clips", #before, "| pov track V" .. pov)
   itm.Timing.CurrentIndex = 1
   fire("Timing", "CurrentIndexChanged")
   fire("Load", "Clicked")
@@ -59,7 +69,8 @@ local ok, err = pcall(function()
   print("  track unchanged (timing and text):", same(before, after))
   local listCount = 0
   for l in itm.Editor.PlainText:gmatch("[^\n]+") do if l:match("%w") then listCount = listCount + 1 end end
-  print("  list lines", listCount)
+  print("  list lines", listCount, "(want " .. (#before + 1) .. ": both tracks)", "| pov clip still there:", #(tl:GetItemListInTrack("video", pov) or {}) == 1,
+    "| pov text", (select(3, rapi.clipText(povClip))))
 
   fire("Restyle", "Clicked")
   print("2 apply:", itm.Status.Text)

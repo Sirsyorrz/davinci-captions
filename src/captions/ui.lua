@@ -131,6 +131,8 @@ function M.run(resolve, fu)
       ToolTip = "Throw away the lines above and split the subtitles into captions again, using the Layout settings on the Style tab (characters per line, lines, max words, seconds). Use it after changing those settings." }),
       ui:Button({ ID = "ResolveLines", Text = "Use Resolve's lines",
         ToolTip = "One caption per subtitle, split and timed exactly like Resolve's subtitle track. Replaces the lines above." }),
+      ui:Button({ ID = "ReadTimeline", Text = "Read from timeline",
+        ToolTip = "Rebuild the lines above from the caption Text+ on the timeline, on every caption track, with the timing they have there. Use it when the list and the timeline have drifted apart. Replaces the lines above; nothing on the timeline changes." }),
       ui:Label({ ID = "EditorInfo", Text = "" })),
   })
 
@@ -1127,6 +1129,23 @@ function M.run(resolve, fu)
     status("Re-split the subtitles with the current Layout settings. Earlier edits to the lines were replaced.")
   end
 
+  function win.On.ReadTimeline.Clicked()
+    if not state then return status("Load subtitles first.") end
+    local _, tl = rapi.context(resolve)
+    if not tl then return status("Open a timeline first.") end
+    local tracks = pipeline.captionTrackList(tl)
+    if #tracks == 0 then return status("No caption Text+ on this timeline to read.") end
+    local newText, n = pipeline.readTracks(tl, state, tracks)
+    if not newText then return status("No caption Text+ on this timeline to read.") end
+    setEditorText(newText)
+    previewCache = {}
+    saveSession(tl)
+    editorInfo()
+    local names = {}
+    for _, t in ipairs(tracks) do names[#names + 1] = "V" .. t end
+    status(string.format("Read %d captions from %s into the list, with their timing on the timeline.", n, table.concat(names, ", ")))
+  end
+
   function win.On.ResolveLines.Clicked()
     if not state then return status("Load subtitles first.") end
     itm.Editor.PlainText = chunk.toEditorText(state.words, chunk.bySubtitle(state.words))
@@ -1220,7 +1239,7 @@ function M.run(resolve, fu)
       editorInfo()
       local parts = { string.format("Updated V%d: %d restyled", track, r.restyled) }
       if r.claimed > 0 then
-        parts[#parts + 1] = string.format("this track wasn't followed yet, so its %d Text+ were read into the Captions list as they are", r.claimed)
+        parts[#parts + 1] = string.format("this track wasn't followed yet, so the %d caption Text+ on the timeline were read into the Captions list as they are", r.claimed)
       end
       if r.handMade > 0 then
         parts[#parts + 1] = string.format("%d of your own Text+ restyled, text and timing kept%s", r.handMade,
@@ -1393,6 +1412,7 @@ function M.run(resolve, fu)
 
   M.win, M.itm, M.disp, M.updatePreview, M.poll = win, itm, disp, updatePreview, function() return poll() end
   M.colourWin, M.colourItems = colourWin, colourItems
+  M.state = function() return state end
   M.currentPreset = function()
     formToPreset(current)
     return current

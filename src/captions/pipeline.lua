@@ -131,9 +131,28 @@ function M.update(resolve, project, timeline, track, state, editorText, preset, 
   local template, err = rapi.ensureTemplate(project, a.drb)
   if not template then return nil, err end
   local claimed = 0
+  local following = false
+  for _, recs in pairs(state.clips or {}) do
+    if next(recs) then following = true end
+  end
   if not next(sync.records(state, track)) then
-    local fromTrack, n = M.claimTrack(timeline, state, track)
-    if fromTrack then editorText, claimed = fromTrack, n end
+    if not following then
+      -- read every caption track, not just this one, so captions on other
+      -- tracks (multiple speakers) stay in the list
+      local tracks = M.captionTrackList(timeline)
+      local listed = false
+      for _, t in ipairs(tracks) do if t == track then listed = true end end
+      if not listed then tracks[#tracks + 1] = track end
+      local fromTracks, n = M.readTracks(timeline, state, tracks)
+      if fromTracks then editorText, claimed = fromTracks, n end
+    else
+      -- other tracks are followed: add this one's Text+ to the list
+      local found = {}
+      for _, it in ipairs(timeline:GetItemListInTrack("video", track) or {}) do
+        found[#found + 1] = { item = it, id = it:GetUniqueId(), s = it:GetStart(), e = it:GetEnd(), track = track }
+      end
+      editorText, claimed = M.adopt(state, editorText, found)
+    end
   end
   local skip, synced
   editorText, skip, synced = M.syncManual(timeline, state, editorText)
@@ -149,9 +168,27 @@ function M.update(resolve, project, timeline, track, state, editorText, preset, 
     all, range = M.captions(timeline, state, editorText, preset)
     if not all then return nil, range end
   end
+  -- captions whose clip is on another track stay there
+  local elsewhere = {}
+  for key, recs in pairs(state.clips or {}) do
+    if key ~= tostring(track) then
+      for _, rec in pairs(recs) do
+        if not rec.seg then
+          elsewhere[rec.key] = elsewhere[rec.key] or {}
+          table.insert(elsewhere[rec.key], rec.origS)
+        end
+      end
+    end
+  end
+  local function onOtherTrack(c)
+    for _, origS in ipairs(elsewhere[sync.key(c.text)] or {}) do
+      if math.abs((c.origS or c.s) - origS) <= 1 then return true end
+    end
+    return false
+  end
   local captions, manualItems = {}, {}
   for _, c in ipairs(all) do
-    if not skip[c.line] then captions[#captions + 1] = c end
+    if not skip[c.line] and not onOtherTrack(c) then captions[#captions + 1] = c end
   end
   local onTrack = rapi.itemIds(timeline, track)
   for _, it in pairs(skip) do
@@ -191,29 +228,76 @@ end
 -- Clips on those tracks that weren't placed by this tool (added or copied by
 -- hand) are returned in `found` for M.adopt.
 function M.reconcile(timeline, state, frame, radius)
-  local result = { deleted = {}, changed = {}, cleared = {}, found = {} }
+  local result = { deleted = {}, changed = {}, cleared = {}, found = {}, moved = 0 }
+  local recordedAnywhere = {}
+  for _, records in pairs(state.clips or {}) do
+    for id in pairs(records) do recordedAnywhere[id] = true end
+  end
+  -- every clip on the timeline, built only when a recorded clip went missing
+  local everywhere
+  local function locate(id)
+    if not everywhere then
+      everywhere = {}
+      for t = 1, timeline:GetTrackCount("video") do
+        for _, it in ipairs(timeline:GetItemListInTrack("video", t) or {}) do
+          everywhere[it:GetUniqueId()] = { item = it, track = t }
+        end
+      end
+    end
+    return everywhere[id]
+  end
+  -- unrecorded tagged clips by original start and text: a clip whose id
+  -- Resolve changed is found again through the tag on its comp
+  local byTag
+  local function retag(rec)
+    if not byTag then
+      byTag = {}
+      locate("")
+      for id, w in pairs(everywhere) do
+        if not recordedAnywhere[id] and w.item:GetFusionCompCount() > 0 then
+          local data = w.item:GetFusionCompByIndex(1):GetData(style.DATA_KEY)
+          if type(data) == "table" and data.origS and data.text then
+            byTag[data.origS .. "|" .. sync.key(data.text)] = { item = w.item, track = w.track, id = id }
+          end
+        end
+      end
+    end
+    local hit = byTag[rec.origS .. "|" .. rec.key]
+    if hit then byTag[rec.origS .. "|" .. rec.key] = nil end
+    return hit
+  end
+
+  local relocations = {}
   for trackKey, records in pairs(state.clips or {}) do
     local track = tonumber(trackKey)
     if track and next(records) then
-      local observed, window, count = rapi.observe(timeline, track, frame, radius or 8)
+      local observed, window = rapi.observe(timeline, track, frame, radius or 8)
       local missing, changed = sync.diff(records, observed, window)
       local byId = {}
       for _, o in ipairs(observed) do
         byId[o.id] = o.item
-        if not records[o.id] then result.found[#result.found + 1] = { item = o.item, id = o.id, s = o.s, e = o.e, track = track } end
+        if not recordedAnywhere[o.id] then result.found[#result.found + 1] = { item = o.item, id = o.id, s = o.s, e = o.e, track = track } end
       end
       if #missing > 0 then
-        local present = count > 0 and rapi.itemIds(timeline, track) or {}
         local gone = {}
         for _, m in ipairs(missing) do
-          local it = present[m.id]
-          if it then
+          local w = locate(m.id)
+          local newId = m.id
+          if not w then
+            w = retag(m.rec)
+            newId = w and w.id
+          end
+          if w and w.track == track and newId == m.id then
             -- moved out of the window: a change, not a deletion
-            local s, e = it:GetStart(), it:GetEnd()
+            local s, e = w.item:GetStart(), w.item:GetEnd()
             if s ~= m.rec.s or e ~= m.rec.e then
-              byId[m.id] = it
+              byId[m.id] = w.item
               changed[#changed + 1] = { id = m.id, rec = m.rec, s = s, e = e }
             end
+          elseif w then
+            -- moved to another track (or the tracks shifted), or Resolve
+            -- gave it a new id: the record follows the clip
+            relocations[#relocations + 1] = { from = records, oldId = m.id, id = newId, track = w.track, item = w.item, rec = m.rec }
           else
             gone[#gone + 1] = m
           end
@@ -223,14 +307,13 @@ function M.reconcile(timeline, state, frame, radius)
         if #gone > 0 and #gone == total then
           state.clips[trackKey] = nil
           result.cleared[#result.cleared + 1] = track
-          gone, changed, result.found = {}, {}, {}
+          gone, changed = {}, {}
         end
         for _, m in ipairs(gone) do
           records[m.id] = nil
           sync.unpin(state, m.rec)
           -- until its line is removed from the list (a hand-made clip's line
-          -- is found through its words, dropped along with it), Apply must not place
-          -- this caption again (see M.dropTombstones)
+          -- is found through its words, dropped along with it)
           state.tombstones = state.tombstones or {}
           state.tombstones[#state.tombstones + 1] = m.rec
           result.deleted[#result.deleted + 1] = m.rec
@@ -242,6 +325,31 @@ function M.reconcile(timeline, state, frame, radius)
         result.changed[#result.changed + 1] = c.rec
       end
     end
+  end
+  -- applied after the loop: adding keys to state.clips while iterating it
+  -- isn't allowed
+  for _, r in ipairs(relocations) do
+    r.from[r.oldId] = nil
+    local key = tostring(r.track)
+    state.clips[key] = state.clips[key] or {}
+    state.clips[key][r.id] = r.rec
+    local s, e = r.item:GetStart(), r.item:GetEnd()
+    if s ~= r.rec.s or e ~= r.rec.e then
+      sync.pin(state, r.rec, s, e)
+      rapi.refitItem(r.item)
+      result.changed[#result.changed + 1] = r.rec
+    end
+    result.moved = result.moved + 1
+  end
+  if #relocations > 0 then
+    for i = #result.found, 1, -1 do
+      for _, r in ipairs(relocations) do
+        if result.found[i] and result.found[i].id == r.id then table.remove(result.found, i) end
+      end
+    end
+  end
+  for key, records in pairs(state.clips or {}) do
+    if not next(records) then state.clips[key] = nil end
   end
   return result
 end
@@ -582,10 +690,38 @@ end
 -- user made. Nothing on the track is replaced or removed. Returns the new
 -- editor text and the number of captions, or nil if the track has no Text+.
 function M.claimTrack(timeline, state, track)
-  local items = timeline:GetItemListInTrack("video", track) or {}
-  table.sort(items, function(a, b) return a:GetStart() < b:GetStart() end)
+  return M.readTracks(timeline, state, { track })
+end
+
+-- Caption tracks for "Read from timeline": every video track holding a
+-- Text+ this tool tagged, except the preview track.
+function M.captionTrackList(timeline)
+  local out = {}
+  for t = 1, timeline:GetTrackCount("video") do
+    if timeline:GetTrackName("video", t) ~= "Caption Preview" then
+      for _, it in ipairs(timeline:GetItemListInTrack("video", t) or {}) do
+        local data = it:GetFusionCompCount() > 0 and it:GetFusionCompByIndex(1):GetData(style.DATA_KEY)
+        if type(data) == "table" then
+          out[#out + 1] = t
+          break
+        end
+      end
+    end
+  end
+  return out
+end
+
+-- The list rebuilt from the Text+ on `tracks`, in time order across them;
+-- see M.claimTrack. Returns the editor text and count, or nil.
+function M.readTracks(timeline, state, tracks)
+  local items = {}
+  for _, t in ipairs(tracks) do
+    for _, it in ipairs(timeline:GetItemListInTrack("video", t) or {}) do items[#items + 1] = { item = it, track = t } end
+  end
+  table.sort(items, function(a, b) return a.item:GetStart() < b.item:GetStart() end)
   local entries = {}
-  for _, item in ipairs(items) do
+  for _, x in ipairs(items) do
+    local item = x.item
     local comp, _, raw = rapi.clipText(item)
     local shown = flatten(raw)
     if shown ~= "" then
@@ -603,13 +739,11 @@ function M.claimTrack(timeline, state, track)
       else
         words = spreadWords(shown, s, e)
       end
-      entries[#entries + 1] = { item = item, id = item:GetUniqueId(), s = s, e = e, line = line, words = words, data = data, comp = comp }
+      entries[#entries + 1] = { item = item, id = item:GetUniqueId(), s = s, e = e, line = line, words = words, data = data, comp = comp, track = x.track }
     end
   end
   if #entries == 0 then return nil end
-  state.words, state.pins, state.tombstones = {}, {}, nil
-  state.clips = state.clips or {}
-  state.clips[tostring(track)] = {}
+  state.words, state.pins, state.tombstones, state.clips = {}, {}, nil, {}
   local lines = {}
   for _, x in ipairs(entries) do
     local seg = "m:" .. x.id
@@ -621,8 +755,8 @@ function M.claimTrack(timeline, state, track)
     d.text, d.words, d.origS, d.handMade = x.line, rel, x.s, true
     d.start, d.dur = x.s, x.e - x.s
     x.comp:SetData(style.DATA_KEY, d)
-    sync.record(state, track, { { id = x.id, s = x.s, e = x.e, origS = x.s, key = sync.key(x.line), seg = seg } })
-    sync.pin(state, sync.records(state, track)[x.id], x.s, x.e)
+    sync.record(state, x.track, { { id = x.id, s = x.s, e = x.e, origS = x.s, key = sync.key(x.line), seg = seg } })
+    sync.pin(state, sync.records(state, x.track)[x.id], x.s, x.e)
   end
   return table.concat(lines, "\n"), #entries
 end

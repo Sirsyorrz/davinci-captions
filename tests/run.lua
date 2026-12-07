@@ -331,7 +331,14 @@ do
       GetFusionCompCount = function() return 0 end }
   end
   local tracks = {}
-  local tl = { GetItemListInTrack = function(_, _, t) return tracks[t] end }
+  local tl = {
+    GetItemListInTrack = function(_, _, t) return tracks[t] end,
+    GetTrackCount = function()
+      local n = 0
+      for t in pairs(tracks) do n = math.max(n, t) end
+      return n
+    end,
+  }
   local function fresh()
     local state = {}
     local placed = {}
@@ -374,10 +381,6 @@ do
   res = pipeline.reconcile(tl, state)
   check("reconcile many deletions", #res.deleted == 8, #res.deleted)
 
-  -- a Text+ added by hand becomes a caption in the list
-  local chunk = require("captions.chunk")
-  local rapi = require("captions.resolve")
-  local presets = require("captions.presets")
   local function textClip(id, s, e, shown)
     local it = item(id, s, e)
     local tool = { Name = "Template", GetInput = function(_, k) if k == "StyledText" then return shown end end }
@@ -391,6 +394,38 @@ do
     it.GetFusionCompByIndex = function() return comp end
     return it
   end
+  -- one clip moved to another track: followed, not deleted
+  state = fresh()
+  local mv = table.remove(tracks[2], 12)
+  tracks[3] = { mv }
+  res = pipeline.reconcile(tl, state)
+  check("clip moved to another track is followed", #res.deleted == 0 and res.moved == 1 and sync.records(state, 3)["c12"] and not sync.records(state, 2)["c12"],
+    #res.deleted .. " " .. tostring(res.moved))
+  tracks[3] = nil
+
+  -- a track added below: the whole caption track is now V3
+  state = fresh()
+  tracks[3], tracks[2] = tracks[2], { item("pov1", 5000, 5100) }
+  res = pipeline.reconcile(tl, state)
+  local n3 = 0
+  for _ in pairs(sync.records(state, 3)) do n3 = n3 + 1 end
+  check("shifted track is followed", #res.deleted == 0 and #res.cleared == 0 and res.moved == 30 and n3 == 30 and state.clips["2"] == nil,
+    #res.deleted .. " deleted, " .. res.moved .. " moved, " .. n3)
+  tracks[2], tracks[3] = tracks[3], nil
+
+  -- Resolve gave a clip a new id: found again through its tag
+  state = fresh()
+  local renamed = textClip("new7", 700, 780, "w7")
+  renamed.comp.data = { origS = 700, text = "w7" }
+  tracks[2][7] = renamed
+  res = pipeline.reconcile(tl, state)
+  check("clip with a new id is matched by its tag", #res.deleted == 0 and res.moved == 1 and sync.records(state, 2)["new7"] and not sync.records(state, 2)["c7"] and #res.found == 0,
+    #res.deleted .. " " .. tostring(res.moved) .. " found " .. #res.found)
+
+  -- a Text+ added by hand becomes a caption in the list
+  local chunk = require("captions.chunk")
+  local rapi = require("captions.resolve")
+  local presets = require("captions.presets")
   state = fresh()
   state.words = {}
   local lines = {}
