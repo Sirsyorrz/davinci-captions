@@ -8,6 +8,8 @@ local session = require("captions.session")
 local chunk = require("captions.chunk")
 local preview = require("captions.preview")
 local style = require("captions.style")
+local sync = require("captions.sync")
+local colour = require("captions.colour")
 
 local M = {}
 
@@ -79,9 +81,6 @@ local FIELDS = {
   { "animation.highlightColor", "HighlightColor", "hex" },
 }
 
-local PREVIEW_WIDTH = 480
-local PREVIEW_HEIGHT = 270
-
 local SPLIT_FIELDS = { MaxChars = true, MaxLines = true, MaxWords = true, MaxSeconds = true }
 
 local function indexOf(list, value)
@@ -109,20 +108,36 @@ function M.run(resolve, fu)
   local state
 
   local function L(text, w) return ui:Label({ Text = text, Weight = 0, MinimumSize = { w or 90, 0 } }) end
-  local function dbl(id, min, max, step, decimals)
-    return ui:DoubleSpinBox({ ID = id, Minimum = min, Maximum = max, SingleStep = step, Decimals = decimals or 3 })
-  end
-  local function int(id, min, max) return ui:SpinBox({ ID = id, Minimum = min, Maximum = max }) end
-  local function hex(id)
-    return ui:HGroup({ Weight = 0 }, {
-      ui:Button({ ID = id .. "Swatch", Text = "", MinimumSize = { 28, 22 }, MaximumSize = { 28, 22 }, ToolTip = "Pick a colour" }),
-      ui:LineEdit({ ID = id, MaximumSize = { 80, 100 } }),
-    })
-  end
   local function row(...) return ui:HGroup({ Weight = 0 }, { ... }) end
 
+  -- Style tab columns: fixed widths so the rows line up
+  local C1, C2, C3, C4 = 110, 190, 84, 104
+  local function sized(props, w)
+    props.MinimumSize, props.MaximumSize, props.Weight = { w, 0 }, { w, 16777215 }, 0
+    return props
+  end
+  local function SL(text, w, tip) return ui:Label(sized({ Text = text, ToolTip = tip }, w or C1)) end
+  local function dbl(id, min, max, step, decimals, w, tip)
+    return ui:DoubleSpinBox(sized({ ID = id, Minimum = min, Maximum = max, SingleStep = step, Decimals = decimals or 3, ToolTip = tip }, w or C4))
+  end
+  local function int(id, min, max, w, tip) return ui:SpinBox(sized({ ID = id, Minimum = min, Maximum = max, ToolTip = tip }, w or C4)) end
+  local function combo(id, w) return ui:ComboBox(sized({ ID = id }, w or C2)) end
+  local function check(id, label, w, tip) return ui:CheckBox(sized({ ID = id, Text = label, ToolTip = tip }, w or C1)) end
+  local function hex(id)
+    return ui:HGroup({ Weight = 0 }, {
+      ui:Button(sized({ ID = id .. "Swatch", Text = "", ToolTip = "Pick a colour", MinimumSize = { 34, 22 }, MaximumSize = { 34, 22 } }, 34)),
+      ui:LineEdit(sized({ ID = id, ToolTip = "Colour as hex, e.g. #FFD400" }, C2 - 40)),
+    })
+  end
+  local function srow(...)
+    local children = { ... }
+    children[#children + 1] = ui:HGap(0, 1)
+    return ui:HGroup({ Weight = 0 }, children)
+  end
+  local function heading(t) return ui:Label({ Text = "<b>" .. t .. "</b>", Weight = 0, MinimumSize = { 0, 26 } }) end
+
   local captionsPage = ui:VGroup({
-    ui:Label({ Text = "One caption per line. Move line breaks to merge or split captions, fix words freely; timing follows the words. Your edits are kept when you close this window.", WordWrap = true, Weight = 0 }),
+    ui:Label({ Text = "One caption per line. Move line breaks to merge or split captions, fix words freely; timing follows the words. Captions you delete, move or trim on the timeline are updated here too.", WordWrap = true, Weight = 0 }),
     ui:TextEdit({ ID = "Editor", Font = ui:Font({ Family = "Monospace", PixelSize = 13 }), LineWrapMode = "NoWrap" }),
     row(ui:Button({ ID = "Regroup", Text = "Re-split captions",
       ToolTip = "Throw away the lines above and split the subtitles into captions again, using the Layout settings on the Style tab (characters per line, lines, max words, seconds). Use it after changing those settings." }),
@@ -131,36 +146,32 @@ function M.run(resolve, fu)
       ui:Label({ ID = "EditorInfo", Text = "" })),
   })
 
-  local styleFields = ui:VGroup({
-    row(L("Font"), ui:ComboBox({ ID = "Font" }), L("Style", 40), ui:ComboBox({ ID = "FontStyle" })),
-    row(L("Size"), dbl("Size", 0.01, 0.5, 0.005), L("Tracking", 60), dbl("Tracking", 0.5, 3, 0.05, 2), L("Height", 50), dbl("PosY", 0, 1, 0.01, 2)),
-    row(L("Text colour"), hex("Color"), L("Case", 40), ui:ComboBox({ ID = "Case" }), ui:CheckBox({ ID = "StripPunct", Text = "Strip punctuation" })),
-    row(ui:CheckBox({ ID = "OutlineOn", Text = "Outline", MinimumSize = { 90, 0 } }), hex("OutlineColor"), L("Thickness", 70), dbl("OutlineThickness", 0, 0.5, 0.01)),
-    row(ui:CheckBox({ ID = "ShadowOn", Text = "Shadow", MinimumSize = { 90, 0 } }), hex("ShadowColor"), L("Opacity", 70), dbl("ShadowOpacity", 0, 1, 0.05, 2), L("Softness", 60), dbl("ShadowSoftness", 0, 50, 1, 1)),
-    row(ui:CheckBox({ ID = "BoxOn", Text = "Box", MinimumSize = { 90, 0 } }), hex("BoxColor"), L("Opacity", 70), dbl("BoxOpacity", 0, 1, 0.05, 2), L("Padding", 60), dbl("BoxPadding", 0, 2, 0.05, 2), ui:CheckBox({ ID = "BoxPerLine", Text = "Per line" })),
-    ui:Label({ Text = "<b>Layout</b>", Weight = 0 }),
-    row(L("Chars per line"), int("MaxChars", 8, 120), L("Lines", 40), int("MaxLines", 1, 3), L("Max words", 70), int("MaxWords", 0, 30), ui:Label({ Text = "(0 = no limit)", Weight = 0 })),
-    row(L("Max seconds"), dbl("MaxSeconds", 0.5, 20, 0.5, 1), L("Min seconds", 80), dbl("MinSeconds", 0.1, 5, 0.1, 1), L("Hold after", 70), dbl("Linger", 0, 3, 0.1, 1)),
-    row(L("Bridge gaps"), dbl("FillGap", 0, 3, 0.1, 1), ui:Label({ Text = "seconds: shorter gaps between captions are closed so text doesn't blink off", Weight = 1 })),
-    ui:Label({ Text = "<b>Animation</b>", Weight = 0 }),
-    row(L("Words"), ui:ComboBox({ ID = "Mode" }), L("Highlight", 60), hex("HighlightColor")),
-    row(L("In"), ui:ComboBox({ ID = "InStyle" }), L("frames", 50), int("InFrames", 0, 60), L("Out", 40), ui:ComboBox({ ID = "OutStyle" }), L("frames", 50), int("OutFrames", 0, 60)),
+  local stylePage = ui:VGroup({
+    srow(check("LivePreview", "Preview on the timeline at the playhead", 400,
+      "Puts one caption on a Caption Preview track at the playhead and keeps it updated as you change anything here. Removed when you close this window.")),
+    heading("Text"),
+    srow(SL("Font"), combo("Font"), SL("Style", C3), combo("FontStyle", C4 + C3 + C4)),
+    srow(SL("Size"), dbl("Size", 0.01, 0.5, 0.005, 3, C2), SL("Tracking", C3), dbl("Tracking", 0.5, 3, 0.05, 2),
+      SL("Height", C3), dbl("PosY", 0, 1, 0.01, 2, C4, "Where the caption sits: 0 is the bottom of the frame, 1 the top")),
+    srow(SL("Colour"), hex("Color"), SL("Case", C3), combo("Case", C4), ui:HGap(10), check("StripPunct", "No punctuation", 150)),
+    srow(check("OutlineOn", "Outline"), hex("OutlineColor"), SL("Thickness", C3), dbl("OutlineThickness", 0, 0.5, 0.01)),
+    srow(check("ShadowOn", "Shadow"), hex("ShadowColor"), SL("Opacity", C3), dbl("ShadowOpacity", 0, 1, 0.05, 2),
+      SL("Softness", C3), dbl("ShadowSoftness", 0, 50, 1, 1)),
+    srow(check("BoxOn", "Box"), hex("BoxColor"), SL("Opacity", C3), dbl("BoxOpacity", 0, 1, 0.05, 2),
+      SL("Padding", C3), dbl("BoxPadding", 0, 2, 0.05, 2), ui:HGap(10), check("BoxPerLine", "Per line", 90, "One box behind each line instead of one around the whole caption")),
+    heading("Layout"),
+    srow(SL("Chars per line"), int("MaxChars", 8, 120, C2), SL("Lines", C3), int("MaxLines", 1, 3),
+      SL("Max words", C3), int("MaxWords", 0, 30, C4, "0 = no limit")),
+    srow(SL("Max seconds"), dbl("MaxSeconds", 0.5, 20, 0.5, 1, C2), SL("Min seconds", C3), dbl("MinSeconds", 0.1, 5, 0.1, 1),
+      SL("Hold after", C3, "Seconds a caption stays up after its last word"), dbl("Linger", 0, 3, 0.1, 1, C4, "Seconds a caption stays up after its last word")),
+    srow(SL("Bridge gaps", C1, "Gaps between captions shorter than this (seconds) are closed so text doesn't blink off"),
+      dbl("FillGap", 0, 3, 0.1, 1, C2, "Gaps between captions shorter than this (seconds) are closed so text doesn't blink off")),
+    heading("Animation"),
+    srow(SL("Words"), combo("Mode"), SL("Highlight", C3), hex("HighlightColor")),
+    srow(SL("In"), combo("InStyle"), SL("Frames", C3), int("InFrames", 0, 60)),
+    srow(SL("Out"), combo("OutStyle"), SL("Frames", C3), int("OutFrames", 0, 60)),
     ui:Label({ ID = "CapturedInfo", Text = "", WordWrap = true, Weight = 0 }),
     ui:VGap(0, 1),
-  })
-
-  local stylePage = ui:HGroup({
-    styleFields,
-    ui:VGroup({ Weight = 0 }, {
-      ui:Label({ ID = "PreviewImage", Text = "", Alignment = { AlignHCenter = true, AlignBottom = true },
-        MinimumSize = { PREVIEW_WIDTH, PREVIEW_HEIGHT }, MaximumSize = { PREVIEW_WIDTH, PREVIEW_HEIGHT } }),
-      ui:Label({ Text = "Outline, shadow and animation aren't drawn here; tick the box below to see them over your footage.", WordWrap = true, Weight = 0,
-        MaximumSize = { PREVIEW_WIDTH, 1000 }, StyleSheet = "color: #888;" }),
-      ui:LineEdit({ ID = "PreviewText", Text = preview.SAMPLE, ToolTip = "Text shown in the preview" }),
-      ui:CheckBox({ ID = "LivePreview", Text = "Also preview on the timeline at the playhead",
-        ToolTip = "Puts one caption on a Caption Preview track at the playhead and keeps it updated, so you can see it over your footage. Removed when you close this window." }),
-      ui:VGap(0, 1),
-    }),
   })
 
   local setupPage = ui:VGroup({
@@ -177,7 +188,7 @@ function M.run(resolve, fu)
   local win = disp:AddWindow({
     ID = "DavinciCaptions",
     WindowTitle = "DaVinci Captions",
-    Geometry = { 120, 100, 1320, 800 },
+    Geometry = { 160, 100, 880, 780 },
   }, ui:VGroup({
     row(L("Subtitles"), ui:ComboBox({ ID = "SubTrack" }), L("Timing", 50), ui:ComboBox({ ID = "Timing" }), ui:Button({ ID = "Load", Text = "Load subtitles" })),
     row(L("Preset"), ui:ComboBox({ ID = "Preset" }), ui:LineEdit({ ID = "PresetName", PlaceholderText = "Preset name" }),
@@ -194,12 +205,6 @@ function M.run(resolve, fu)
   local pollTimer = ui:Timer({ ID = "Poll", Interval = 400 })
   local poll
 
-  local colourWin = disp:AddWindow({ ID = "CaptionsColour", WindowTitle = "Pick a colour", Geometry = { 400, 300, 420, 240 } }, ui:VGroup({
-    ui:ColorPicker({ ID = "Picker", Color = { R = 1, G = 1, B = 1, A = 1 } }),
-    ui:HGroup({ Weight = 0 }, { ui:HGap(0, 1), ui:Button({ ID = "PickOK", Text = "OK" }), ui:Button({ ID = "PickCancel", Text = "Cancel" }) }),
-  }))
-  local colourItems = colourWin:GetItems()
-  local colourTarget
   local updatePreview
 
   local itm = win:GetItems()
@@ -386,35 +391,25 @@ function M.run(resolve, fu)
   end
 
   -- Captions under the playhead come from the list, rebuilt only when the
-  -- list or layout changed.
+  -- list, layout or timeline pins changed.
   local previewCache = {}
   local function previewCaptions(tl)
     if not state then return nil end
     local key = itm.Editor.PlainText .. "\0" .. util.serialize(current.layout) .. "\0" .. util.serialize(current.look)
+      .. "\0" .. util.serialize(state.pins or {})
     if previewCache.key ~= key then
       local words, caps = chunk.fromEditorText(itm.Editor.PlainText, state.words)
-      previewCache = { key = key, captions = #caps > 0 and rapi.buildCaptions(words, caps, rapi.fps(tl), current) or {} }
+      previewCache = { key = key, captions = #caps > 0 and rapi.buildCaptions(words, caps, rapi.fps(tl), current, state.pins) or {} }
     end
     return previewCache.captions
   end
 
-  local function drawPreview()
-    local sample = text.trim(itm.PreviewText.Text or "")
-    if sample == "" then sample = preview.SAMPLE end
-    local ok, html, sheet = pcall(preview.html, current, sample, PREVIEW_WIDTH, PREVIEW_HEIGHT)
-    if ok then
-      itm.PreviewImage.StyleSheet = sheet
-      itm.PreviewImage.Text = html
-    end
-  end
-
   function updatePreview()
-    formToPreset(current)
-    drawPreview()
     if not itm.LivePreview.Checked then return end
+    formToPreset(current)
     local project, tl = rapi.context(resolve)
     if not tl then return end
-    local ok, err2 = pcall(function()
+    local ok, err = pcall(function()
       local template = assert(rapi.ensureTemplate(project, pipeline.assets().drb))
       local frame = preview.playhead(tl)
       local caption = preview.captionAt(previewCaptions(tl), frame, rapi.fps(tl), current)
@@ -423,26 +418,19 @@ function M.run(resolve, fu)
       restoreMarks()
       if not shown then error(why or "could not style the preview") end
     end)
-    if not ok then status("Preview failed: " .. tostring(err2)) end
+    if not ok then status("Preview failed: " .. tostring(err)) end
   end
 
   local function schedulePreview()
-    formToPreset(current)
-    drawPreview()
     if itm.LivePreview.Checked then previewTimer:Start() end
   end
 
-  -- colours: swatch buttons open a picker; the hex box stays editable
-  local function hexToRgb(h)
-    local r, g, b = (h or ""):match("^#?(%x%x)(%x%x)(%x%x)$")
-    if not r then return nil end
-    return tonumber(r, 16) / 255, tonumber(g, 16) / 255, tonumber(b, 16) / 255
-  end
-
+  -- Colours: each swatch opens a picker with basic colours, recent picks,
+  -- hue/saturation/brightness and RGB sliders and a hex box.
   local function setSwatch(id)
-    local h = itm[id].Text or ""
-    if hexToRgb(h) then
-      itm[id .. "Swatch"].StyleSheet = "background-color: " .. (h:sub(1, 1) == "#" and h or "#" .. h) .. "; border: 1px solid #777; border-radius: 3px;"
+    local r, g, b = colour.parse(itm[id].Text)
+    if r then
+      itm[id .. "Swatch"].StyleSheet = "background-color: " .. colour.hex(r, g, b) .. "; border: 1px solid #888; border-radius: 3px;"
     end
   end
 
@@ -451,23 +439,168 @@ function M.run(resolve, fu)
     if f[3] == "hex" then COLOUR_IDS[#COLOUR_IDS + 1] = f[2] end
   end
 
-  for _, id in ipairs(COLOUR_IDS) do
-    win.On[id .. "Swatch"].Clicked = function()
-      local r, g, b = hexToRgb(itm[id].Text)
-      colourTarget = id
-      colourItems.Picker.Color = { R = r or 1, G = g or 1, B = b or 1, A = 1 }
-      colourWin:Show()
-      colourWin:Raise()
+  local CHANNELS = {
+    { "H", "Hue", 359 }, { "S", "Saturation", 100 }, { "V", "Brightness", 100 },
+    { "R", "Red", 255 }, { "G", "Green", 255 }, { "B", "Blue", 255 },
+  }
+  local RECENT = 8
+  local function swatchButton(id)
+    return ui:Button({ ID = id, Text = "", MinimumSize = { 30, 24 }, MaximumSize = { 30, 24 }, Weight = 0 })
+  end
+  local paletteRows = {}
+  for r = 0, #colour.PALETTE / 8 - 1 do
+    local buttons = {}
+    for c = 1, 8 do buttons[c] = swatchButton("Basic" .. (r * 8 + c)) end
+    paletteRows[#paletteRows + 1] = ui:HGroup({ Weight = 0 }, buttons)
+  end
+  local recentButtons = {}
+  for i = 1, RECENT do recentButtons[i] = swatchButton("Recent" .. i) end
+  local channelRows = {}
+  for _, ch in ipairs(CHANNELS) do
+    channelRows[#channelRows + 1] = ui:HGroup({ Weight = 0 }, {
+      ui:Label({ Text = ch[2], Weight = 0, MinimumSize = { 76, 0 }, MaximumSize = { 76, 100 } }),
+      ui:Slider({ ID = ch[1], Minimum = 0, Maximum = ch[3], Orientation = "Horizontal", MinimumSize = { 200, 22 } }),
+      ui:SpinBox({ ID = ch[1] .. "Spin", Minimum = 0, Maximum = ch[3], Weight = 0, MinimumSize = { 64, 0 }, MaximumSize = { 64, 100 } }),
+    })
+  end
+  local pickerLeft = { ui:Label({ Text = "Basic colours", Weight = 0 }) }
+  for _, r in ipairs(paletteRows) do pickerLeft[#pickerLeft + 1] = r end
+  pickerLeft[#pickerLeft + 1] = ui:Label({ Text = "Recent", Weight = 0, MinimumSize = { 0, 26 } })
+  pickerLeft[#pickerLeft + 1] = ui:HGroup({ Weight = 0 }, recentButtons)
+  pickerLeft[#pickerLeft + 1] = ui:VGap(0, 1)
+  local pickerRight = {
+    ui:HGroup({ Weight = 0 }, {
+      ui:Label({ ID = "OldSwatch", Text = "", ToolTip = "Current colour", MinimumSize = { 80, 64 }, MaximumSize = { 80, 64 } }),
+      ui:Label({ ID = "NewSwatch", Text = "", ToolTip = "New colour", MinimumSize = { 0, 64 }, MaximumSize = { 16777215, 64 } }),
+    }),
+  }
+  for _, r in ipairs(channelRows) do pickerRight[#pickerRight + 1] = r end
+  pickerRight[#pickerRight + 1] = ui:HGroup({ Weight = 0 }, {
+    ui:Label({ Text = "Hex", Weight = 0, MinimumSize = { 76, 0 }, MaximumSize = { 76, 100 } }),
+    ui:LineEdit({ ID = "PickHex", Weight = 0, MinimumSize = { 100, 0 }, MaximumSize = { 100, 100 } }),
+    ui:HGap(0, 1),
+  })
+  pickerRight[#pickerRight + 1] = ui:VGap(0, 1)
+
+  local colourWin = disp:AddWindow({ ID = "CaptionsColour", WindowTitle = "Select colour", Geometry = { 360, 260, 720, 360 } }, ui:VGroup({
+    ui:HGroup({
+      ui:VGroup({ Weight = 0 }, pickerLeft),
+      ui:HGap(16),
+      ui:VGroup(pickerRight),
+    }),
+    ui:HGroup({ Weight = 0 }, { ui:HGap(0, 1), ui:Button({ ID = "PickCancel", Text = "Cancel", MinimumSize = { 100, 0 } }),
+      ui:Button({ ID = "PickOK", Text = "OK", MinimumSize = { 100, 0 } }) }),
+  }))
+  local colourItems = colourWin:GetItems()
+  local colourTarget
+  local pick = { R = 255, G = 255, B = 255, H = 0, S = 0, V = 100 }
+
+  for i, hx in ipairs(colour.PALETTE) do
+    colourItems["Basic" .. i].StyleSheet = "background-color: " .. hx .. "; border: 1px solid #555;"
+    colourItems["Basic" .. i].ToolTip = hx
+  end
+
+  local function sliderCss(stops)
+    return "QSlider::groove:horizontal { height: 14px; border: 1px solid #555; border-radius: 3px; background: qlineargradient(x1:0, y1:0, x2:1, y2:0, "
+      .. stops .. "); } QSlider::handle:horizontal { background: #f2f2f2; border: 1px solid #222; width: 8px; margin: -3px 0; border-radius: 2px; }"
+  end
+  local function hsvHex(h, s, v) return colour.hex(colour.hsvToRgb(h, s, v)) end
+
+  local function showRecent()
+    local recent = settings.recentColours or {}
+    for i = 1, RECENT do
+      local hx = recent[i]
+      colourItems["Recent" .. i].StyleSheet = hx and ("background-color: " .. hx .. "; border: 1px solid #555;") or "border: 1px dashed #555;"
+      colourItems["Recent" .. i].ToolTip = hx or ""
     end
   end
 
+  -- Widget events arrive after the value is set, so each handler only acts
+  -- on values that differ from `pick`; values set here come back as no-ops.
+  local function refreshPicker()
+    for _, ch in ipairs(CHANNELS) do
+      local id = ch[1]
+      if colourItems[id].Value ~= pick[id] then colourItems[id].Value = pick[id] end
+      if colourItems[id .. "Spin"].Value ~= pick[id] then colourItems[id .. "Spin"].Value = pick[id] end
+    end
+    local hx = colour.hex(pick.R, pick.G, pick.B)
+    if (colourItems.PickHex.Text or ""):upper():gsub("^#?", "#") ~= hx then colourItems.PickHex.Text = hx end
+    colourItems.NewSwatch.StyleSheet = "background-color: " .. hx .. "; border: 1px solid #888;"
+    local h, s, v, r, g, b = pick.H, pick.S, pick.V, pick.R, pick.G, pick.B
+    colourItems.H.StyleSheet = sliderCss("stop:0 #FF0000, stop:0.167 #FFFF00, stop:0.333 #00FF00, stop:0.5 #00FFFF, stop:0.667 #0000FF, stop:0.833 #FF00FF, stop:1 #FF0000")
+    colourItems.S.StyleSheet = sliderCss("stop:0 " .. hsvHex(h, 0, v) .. ", stop:1 " .. hsvHex(h, 100, v))
+    colourItems.V.StyleSheet = sliderCss("stop:0 #000000, stop:1 " .. hsvHex(h, s, 100))
+    colourItems.R.StyleSheet = sliderCss("stop:0 " .. colour.hex(0, g, b) .. ", stop:1 " .. colour.hex(255, g, b))
+    colourItems.G.StyleSheet = sliderCss("stop:0 " .. colour.hex(r, 0, b) .. ", stop:1 " .. colour.hex(r, 255, b))
+    colourItems.B.StyleSheet = sliderCss("stop:0 " .. colour.hex(r, g, 0) .. ", stop:1 " .. colour.hex(r, g, 255))
+  end
+
+  local function pickRgb(r, g, b)
+    pick.R, pick.G, pick.B = r, g, b
+    pick.H, pick.S, pick.V = colour.rgbToHsv(r, g, b, pick.H, pick.S)
+    refreshPicker()
+  end
+
+  local function channelChanged(id, value)
+    value = math.floor((value or 0) + 0.5)
+    if pick[id] == value then return end
+    pick[id] = value
+    if id == "R" or id == "G" or id == "B" then
+      pick.H, pick.S, pick.V = colour.rgbToHsv(pick.R, pick.G, pick.B, pick.H, pick.S)
+    else
+      pick.R, pick.G, pick.B = colour.hsvToRgb(pick.H, pick.S, pick.V)
+    end
+    refreshPicker()
+  end
+
+  for _, ch in ipairs(CHANNELS) do
+    local id = ch[1]
+    colourWin.On[id].ValueChanged = function() channelChanged(id, colourItems[id].Value) end
+    colourWin.On[id .. "Spin"].ValueChanged = function() channelChanged(id, colourItems[id .. "Spin"].Value) end
+  end
+
+  function colourWin.On.PickHex.TextChanged()
+    local r, g, b = colour.parse(colourItems.PickHex.Text)
+    if r and (r ~= pick.R or g ~= pick.G or b ~= pick.B) then pickRgb(r, g, b) end
+  end
+
+  for i, hx in ipairs(colour.PALETTE) do
+    colourWin.On["Basic" .. i].Clicked = function() pickRgb(colour.parse(hx)) end
+  end
+  for i = 1, RECENT do
+    colourWin.On["Recent" .. i].Clicked = function()
+      local hx = (settings.recentColours or {})[i]
+      if hx then pickRgb(colour.parse(hx)) end
+    end
+  end
+
+  local function openPicker(id)
+    colourTarget = id
+    local r, g, b = colour.parse(itm[id].Text)
+    r, g, b = r or 255, g or 255, b or 255
+    colourItems.OldSwatch.StyleSheet = "background-color: " .. colour.hex(r, g, b) .. "; border: 1px solid #888;"
+    showRecent()
+    pickRgb(r, g, b)
+    colourWin:Show()
+    colourWin:Raise()
+  end
+
+  for _, id in ipairs(COLOUR_IDS) do
+    win.On[id .. "Swatch"].Clicked = function() openPicker(id) end
+  end
+
   function colourWin.On.PickOK.Clicked()
-    local c = colourItems.Picker.Color or {}
-    local function byte(v) return math.max(0, math.min(255, math.floor((v or 0) * 255 + 0.5))) end
+    local hx = colour.hex(pick.R, pick.G, pick.B)
     if colourTarget then
-      itm[colourTarget].Text = string.format("#%02X%02X%02X", byte(c.R), byte(c.G), byte(c.B))
+      itm[colourTarget].Text = hx
       setSwatch(colourTarget)
     end
+    local recent = { hx }
+    for _, old in ipairs(settings.recentColours or {}) do
+      if old ~= hx and #recent < RECENT then recent[#recent + 1] = old end
+    end
+    settings.recentColours = recent
+    saveSettings(settings)
     colourWin:Hide()
   end
 
@@ -550,6 +683,10 @@ function M.run(resolve, fu)
     return true
   end
 
+  local function saveSession(tl)
+    if tl and state then session.save(tl, state.track, state, itm.Editor.PlainText) end
+  end
+
   -- Words changed on the caption clip under the playhead (in the Inspector)
   -- are copied into the matching line of the list.
   local function syncFromInspector(tl, captions)
@@ -565,46 +702,97 @@ function M.run(resolve, fu)
     local now = tool and style.getText(comp, tool)
     if not now or sameWords(now, data.text) then return end
     local start = item:GetStart()
-    for k, c in ipairs(captions) do
+    for _, c in ipairs(captions) do
       if c.s == start then
         local lines = editorLines()
-        local i = lineOfCaption(lines, k)
+        local i = lineOfCaption(lines, c.line)
         if not i or not sameWords(lines[i], data.text) then return end
         local flat = text.trim((now:gsub("%s+", " ")))
         lines[i] = flat
+        sync.rekey(state, sync.key(data.text), c.origS, sync.key(flat))
         setEditorText(table.concat(lines, "\n"))
         data.text = flat
         comp:SetData(style.DATA_KEY, data)
-        if state then session.save(tl, state.track, state, itm.Editor.PlainText) end
+        saveSession(tl)
         editorInfo()
         playheadCaption = nil
-        status("Updated caption " .. k .. " in the list from the Inspector: " .. flat)
+        status("Updated caption " .. c.line .. " in the list from the Inspector: " .. flat)
         return
       end
     end
   end
 
+  -- Apply what pipeline.reconcile found: drop lines whose clips were deleted
+  -- and report moves and trims (already pinned and refitted).
+  local function timelineChanged(tl, res)
+    if #res.deleted == 0 and #res.changed == 0 and #res.cleared == 0 then return false end
+    previewCache = {}
+    local msgs = {}
+    if #res.deleted > 0 then
+      local captions = previewCaptions(tl) or {}
+      local lines = editorLines()
+      local drop, n = {}, 0
+      for _, rec in ipairs(res.deleted) do
+        for _, c in ipairs(captions) do
+          if math.abs(c.origS - rec.origS) <= 1 and sync.key(c.text) == rec.key then
+            local i = lineOfCaption(lines, c.line)
+            if i and not drop[i] then drop[i], n = true, n + 1 end
+            break
+          end
+        end
+      end
+      if n > 0 then
+        local kept = {}
+        for i, line in ipairs(lines) do
+          if not drop[i] then kept[#kept + 1] = line end
+        end
+        setEditorText(table.concat(kept, "\n"))
+        msgs[#msgs + 1] = string.format("Removed %d caption%s you deleted on the timeline from the list.", n, n == 1 and "" or "s")
+      end
+    end
+    if #res.changed > 0 then
+      msgs[#msgs + 1] = string.format("Kept the timing of %d caption%s you moved or trimmed and fitted the animation to it.",
+        #res.changed, #res.changed == 1 and "" or "s")
+    end
+    for _, t in ipairs(res.cleared) do
+      msgs[#msgs + 1] = string.format("The captions placed on V%d are all gone, so that track is no longer followed.", t)
+    end
+    saveSession(tl)
+    editorInfo()
+    playheadCaption = nil
+    if #msgs > 0 then status(table.concat(msgs, " ")) end
+    return true
+  end
+
+  local function catchUp(tl)
+    if not state or not state.clips or not next(state.clips) then return end
+    local ok, res = pcall(pipeline.reconcile, tl, state)
+    if ok then timelineChanged(tl, res) end
+  end
+
   function poll()
-    if not state or settingText then return end
+    if not state or settingText or pending then return end
     local _, tl = rapi.context(resolve)
     if not tl then return end
+    local typing = os.time() - lastTyped < 2
+    local frame = preview.playhead(tl)
+    if not typing and state.clips and next(state.clips) then
+      local ok, res = pcall(pipeline.reconcile, tl, state, frame, 8)
+      if ok then timelineChanged(tl, res) end
+    end
     local captions = previewCaptions(tl)
     if not captions or #captions == 0 then return end
-    local typing = os.time() - lastTyped < 2
-    if not typing then pcall(syncFromInspector, tl, previewCaptions(tl)) end
-    local frame = preview.playhead(tl)
-    local lo, hi, k = 1, #captions, nil
-    while lo <= hi do
-      local mid = math.floor((lo + hi) / 2)
-      if captions[mid].s <= frame then k, lo = mid, mid + 1 else hi = mid - 1 end
-    end
-    if k and frame >= captions[k].e then k = nil end
-    if k == playheadCaption then return end
-    playheadCaption = k
+    if not typing then pcall(syncFromInspector, tl, captions) end
+    captions = previewCaptions(tl)
+    local k = sync.bisect(captions, frame, function(c) return c.s end)
+    local c = captions[k]
+    local line = c and frame >= c.s and frame < c.e and c.line or nil
+    if line == playheadCaption then return end
+    playheadCaption = line
     editorInfo()
-    if k and not typing then
+    if line and not typing then
       local lines = editorLines()
-      local i = lineOfCaption(lines, k)
+      local i = lineOfCaption(lines, line)
       if i then pcall(selectLine, lines, i) end
     end
   end
@@ -711,6 +899,7 @@ function M.run(resolve, fu)
       if saved then
         state.words = saved.words or state.words
         state.accurate, state.ranges = saved.accurate, saved.ranges
+        state.pins, state.clips = saved.pins, saved.clips
       end
       -- same subtitles as last time, and whisper (if wanted) already covers
       -- this In/Out: reuse the words and the edited lines
@@ -779,8 +968,10 @@ function M.run(resolve, fu)
     session.save(tl, state.track, state, itm.Editor.PlainText)
     later("Placing captions...", function()
       removePreview()
+      catchUp(tl)
       local track, failed, n = pipeline.generate(resolve, project, tl, state, itm.Editor.PlainText, current)
       if not track then return status("Error: " .. tostring(failed)) end
+      saveSession(tl)
       refreshTracks()
       status(string.format("Placed %d captions on V%d.%s", n, track, failed > 0 and string.format(" %d could not be styled.", failed) or ""))
       schedulePreview()
@@ -804,8 +995,10 @@ function M.run(resolve, fu)
     session.save(tl, state.track, state, itm.Editor.PlainText)
     later("Updating captions on V" .. track .. "...", function()
       local project = resolve:GetProjectManager():GetCurrentProject()
+      catchUp(tl)
       local r, err = pipeline.update(resolve, project, tl, track, state, itm.Editor.PlainText, current)
       if not r then return status("Error: " .. tostring(err)) end
+      saveSession(tl)
       local parts = { string.format("Updated V%d: %d restyled", track, r.restyled) }
       if r.removed > 0 or r.added > 0 then
         parts[#parts + 1] = string.format("%d changed captions replaced by %d new ones", r.removed, r.added)
@@ -886,10 +1079,6 @@ function M.run(resolve, fu)
     if not loading then persist() end
   end
 
-  function win.On.PreviewText.TextChanged()
-    schedulePreview()
-  end
-
   function win.On.DavinciCaptions.Close()
     pollTimer:Stop()
     colourWin:Hide()
@@ -912,10 +1101,12 @@ function M.run(resolve, fu)
     state.track = sub
     state.words = saved.words or state.words
     state.accurate, state.ranges = saved.accurate, saved.ranges
+    state.pins, state.clips = saved.pins, saved.clips
     state.split = saved.split
     itm.Editor.PlainText = saved.editor or pipeline.regroup(state, rapi.fps(tl), current)
     editorInfo()
     status("Restored your captions from last time on this timeline.")
+    catchUp(tl)
   end
 
   refreshTracks()

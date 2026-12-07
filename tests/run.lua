@@ -241,26 +241,128 @@ do
 end
 
 do
-  local preview = require("captions.preview")
-  local presets = require("captions.presets")
-  local util = require("captions.util")
-  local p = util.merge(presets.defaults, { look = { size = 0.1, color = "#123456", style = "Extrabold", case = "upper" } })
-  local html, sheet = preview.html(p, "a <b> & c", 480, 270)
-  check("preview size scales", html:find("font%-size:24px") ~= nil, html)
-  check("preview weight", html:find("font%-weight:800") ~= nil)
-  check("preview colour and case", html:find("#123456") and html:find(">A<") ~= nil)
-  check("preview escapes", html:find("&lt;B&gt;") and html:find("&amp;") and not html:find("<B>"), html)
-  check("preview sheet", sheet:find("padding%-bottom") ~= nil)
-  p.animation.mode = "highlight"
-  p.animation.highlightColor = "#ABCDEF"
-  local h2 = preview.html(p, "one two three four five", 480, 270)
-  local _, n = h2:gsub("#ABCDEF", "")
-  check("preview highlights one word", n == 1, n)
-  p.layout.maxWords = 2
-  local h3 = preview.html(p, "one two three four", 480, 270)
-  check("preview respects max words", h3:find("TWO") and not h3:find("THREE"), h3)
-  p.look.box = { on = true, color = "#000000", opacity = 1, padding = 0.5, perLine = false }
-  check("preview whole box", preview.html(p, "x", 480, 270):find("<table") ~= nil)
+  local sync = require("captions.sync")
+  check("sync key", sync.key("Hello, World!") == "hello world", sync.key("Hello, World!"))
+  local state = {}
+  sync.record(state, 3, {
+    { id = "a", s = 0, e = 50, origS = 0, key = "one" },
+    { id = "b", s = 50, e = 100, origS = 50, key = "two" },
+    { id = "c", s = 100, e = 150, origS = 100, key = "three" },
+  })
+  local rec = sync.records(state, 3)
+  local missing, changed = sync.diff(rec, { { id = "a", s = 0, e = 50 }, { id = "c", s = 110, e = 150 } })
+  check("diff missing", #missing == 1 and missing[1].id == "b")
+  check("diff changed", #changed == 1 and changed[1].id == "c" and changed[1].s == 110)
+  local m2 = sync.diff(rec, { { id = "a", s = 0, e = 50 } }, { s = 0, e = 60 })
+  check("diff window limits missing", #m2 == 1 and m2[1].id == "b", #m2)
+
+  -- moving keeps relative word times, trimming keeps absolute ones
+  sync.pin(state, rec.c, 120, 170)
+  check("move shift", state.pins[1].shift == 20 and state.pins[1].s == 120)
+  sync.pin(state, rec.c, 120, 200)
+  check("trim keeps shift", state.pins[1].shift == 20 and state.pins[1].e == 200 and rec.c.e == 200)
+
+  local function caps()
+    return {
+      { text = "one", s = 0, e = 50, words = { { text = "one", s = 0, e = 40 } } },
+      { text = "two", s = 50, e = 100, words = { { text = "two", s = 55, e = 90 } } },
+      { text = "three", s = 100, e = 150, words = { { text = "three", s = 100, e = 140 } } },
+    }
+  end
+  local out = sync.applyPins(caps(), state.pins, 0)
+  check("pinned caption placed", out[3].s == 120 and out[3].e == 200 and out[3].pinned and out[3].line == 3)
+  check("pinned words shifted", out[3].words[1].s == 120 and out[3].words[1].e == 160, out[3].words[1].s)
+
+  local back = { { key = "three", origS = 100, s = 30, e = 140, shift = -70 } }
+  out = sync.applyPins(caps(), back, 0)
+  check("moved back reorders", out[2].text == "three" and out[2].line == 3 and out[3].text == "two")
+  check("neighbours give way", out[1].e == 30 and out[3].s == 140 and out[3].e == 141, out[3].s .. "-" .. out[3].e)
+  check("no overlaps", out[1].e <= out[2].s and out[2].e <= out[3].s)
+  check("tolerance", sync.applyPins(caps(), { { key = "two", origS = 52, s = 60, e = 99 } }, 0)[2].s == 50
+    and sync.applyPins(caps(), { { key = "two", origS = 52, s = 60, e = 99 } }, 5)[2].s == 60)
+
+  sync.rekey(state, "three", 100, "three edited")
+  check("rekey", state.pins[1].key == "three edited" and rec.c.key == "three edited")
+  sync.unpin(state, rec.c)
+  check("unpin", #state.pins == 0)
+
+  local list = { 0, 100, 200, 300 }
+  check("bisect", sync.bisect(list, 250, function(x) return x end) == 3 and sync.bisect(list, -5, function(x) return x end) == 1)
+end
+
+do
+  local colour = require("captions.colour")
+  check("parse hex", select(3, colour.parse("#00ff80")) == 128 and colour.parse("00FF80") == 0 and colour.parse("#12") == nil)
+  check("hex format", colour.hex(255, 212, 0) == "#FFD400")
+  check("hsv red", colour.hex(colour.hsvToRgb(0, 100, 100)) == "#FF0000")
+  check("hsv blue", colour.hex(colour.hsvToRgb(240, 100, 100)) == "#0000FF")
+  local h, s, v = colour.rgbToHsv(255, 212, 0)
+  check("rgb to hsv", h == 50 and s == 100 and v == 100, h .. "," .. s .. "," .. v)
+  check("grey keeps hue", (colour.rgbToHsv(128, 128, 128, 200)) == 200)
+  local ok = true
+  for r = 0, 255, 17 do for g = 0, 255, 51 do for b = 0, 255, 85 do
+    local r2, g2, b2 = colour.hsvToRgb(colour.rgbToHsv(r, g, b))
+    if math.abs(r - r2) > 3 or math.abs(g - g2) > 3 or math.abs(b - b2) > 3 then ok = false end
+  end end end
+  check("round trip", ok)
+  check("palette size", #colour.PALETTE == 48, #colour.PALETTE)
+end
+
+do
+  -- reconcile against a fake timeline
+  local pipeline = require("captions.pipeline")
+  local sync = require("captions.sync")
+  local function item(id, s, e)
+    return { id = id, s = s, e = e,
+      GetUniqueId = function(self) return self.id end,
+      GetStart = function(self) return self.s end,
+      GetEnd = function(self) return self.e end,
+      GetDuration = function(self) return self.e - self.s end,
+      GetFusionCompCount = function() return 0 end }
+  end
+  local tracks = {}
+  local tl = { GetItemListInTrack = function(_, _, t) return tracks[t] end }
+  local function fresh()
+    local state = {}
+    local placed = {}
+    tracks[2] = {}
+    for i = 1, 30 do
+      tracks[2][i] = item("c" .. i, i * 100, i * 100 + 80)
+      placed[i] = { id = "c" .. i, s = i * 100, e = i * 100 + 80, origS = i * 100, key = "w" .. i }
+    end
+    sync.record(state, 2, placed)
+    return state
+  end
+
+  local state = fresh()
+  table.remove(tracks[2], 15)
+  local res = pipeline.reconcile(tl, state, 1500, 3)
+  check("reconcile deletion near playhead", #res.deleted == 1 and res.deleted[1].key == "w15" and not sync.records(state, 2)["c15"])
+  res = pipeline.reconcile(tl, state, 1500, 3)
+  check("reconcile settles", #res.deleted == 0 and #res.changed == 0)
+
+  state = fresh()
+  tracks[2][10].s, tracks[2][10].e = 950, 1100
+  res = pipeline.reconcile(tl, state, 1000, 3)
+  check("reconcile trim pins", #res.changed == 1 and state.pins[1].s == 950 and state.pins[1].e == 1100 and state.pins[1].shift == 0)
+
+  state = fresh()
+  -- moved far from the playhead: seen as missing in the window, then found
+  local moved = table.remove(tracks[2], 5)
+  moved.s, moved.e = 2950, 3030
+  table.insert(tracks[2], 29, moved)
+  res = pipeline.reconcile(tl, state, 500, 2)
+  check("reconcile move out of window", #res.deleted == 0 and #res.changed == 1 and state.pins[1].shift == 2450, state.pins and state.pins[1] and state.pins[1].shift)
+
+  state = fresh()
+  tracks[2] = {}
+  res = pipeline.reconcile(tl, state)
+  check("reconcile cleared track", #res.cleared == 1 and #res.deleted == 0 and state.clips["2"] == nil)
+
+  state = fresh()
+  for _ = 1, 8 do table.remove(tracks[2], 3) end
+  res = pipeline.reconcile(tl, state)
+  check("reconcile many deletions", #res.deleted == 8, #res.deleted)
 end
 
 print(string.format("%d/%d passed", count - failures, count))

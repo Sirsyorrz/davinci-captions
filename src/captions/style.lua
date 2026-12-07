@@ -134,7 +134,10 @@ local function key(plan, id, frame, value)
   plan[id][frame] = value
 end
 
-local function applyPlan(comp, tool, plan)
+-- `origin`: comp frame of the clip's first frame (non-zero once its head
+-- has been trimmed on the timeline)
+local function applyPlan(comp, tool, plan, origin)
+  origin = origin or 0
   for id, keys in pairs(plan) do
     tool[id] = nil
     if id == "Center" then
@@ -142,7 +145,7 @@ local function applyPlan(comp, tool, plan)
       -- an element's inputs can be missing on a captured Text+; skip those
       local input = tool[id]
       if input then
-        for f, v in pairs(keys) do input[f] = v end
+        for f, v in pairs(keys) do input[f + origin] = v end
       end
     else
       -- linear, because smooth keys overshoot around the hard steps the
@@ -150,7 +153,7 @@ local function applyPlan(comp, tool, plan)
       local spline = comp:BezierSpline()
       tool[id] = spline
       local linear = {}
-      for f, v in pairs(keys) do linear[f] = { v, Flags = { Linear = true } } end
+      for f, v in pairs(keys) do linear[f + origin] = { v, Flags = { Linear = true } } end
       spline:SetKeyFrames(linear, true)
     end
   end
@@ -261,6 +264,29 @@ local function typewriterPlan(plan, total, dur, anim)
   key(plan, "End", frames, 1)
 end
 
+-- The un-animated values of the inputs animate() keys, so the animation can
+-- be rebuilt later for a different clip length.
+function M.baseValues(tool)
+  local base = { Size = tool:GetInput("Size"), Center = tool:GetInput("Center"), Opacity = {} }
+  for e = 1, 8 do base.Opacity[e] = tool:GetInput("Opacity" .. e) end
+  return base
+end
+
+function M.restoreBase(tool, base)
+  for _, id in ipairs({ "Size", "Center", "Start", "End" }) do tool[id] = nil end
+  if base.Size then tool:SetInput("Size", base.Size) end
+  if base.Center then tool:SetInput("Center", base.Center) end
+  tool:SetInput("Start", 0)
+  tool:SetInput("End", 1)
+  for e, v in pairs(base.Opacity or {}) do
+    local e2 = tonumber(e)
+    if e2 then
+      tool["Opacity" .. e2] = nil
+      tool:SetInput("Opacity" .. e2, v)
+    end
+  end
+end
+
 -- Remove what an earlier run added so restyling starts from the preset.
 function M.reset(comp)
   for _, t in pairs(comp:GetToolList(false) or {}) do
@@ -290,7 +316,7 @@ local function addHighlight(comp, base, color)
 end
 
 -- caption: { display = shown text, wordTimes = { comp-local frame per word } }
-function M.animate(comp, tool, caption, anim, look, dur)
+function M.animate(comp, tool, caption, anim, look, dur, origin)
   comp:Lock()
   local ok, err = pcall(function()
     local ranges, total = M.wordRanges(caption.display, #caption.wordTimes)
@@ -308,7 +334,7 @@ function M.animate(comp, tool, caption, anim, look, dur)
       elseif anim.mode == "highlight" and i == 2 then
         highlightPlan(plan, ranges, total, caption.wordTimes, dur)
       end
-      applyPlan(comp, t, plan)
+      applyPlan(comp, t, plan, origin)
     end
   end)
   comp:Unlock()
@@ -320,8 +346,9 @@ local SPLINE_TYPES = { BezierSpline = true, XYPath = true, PolyPath = true }
 -- Stretch a captured preset's keyframes to a caption of a different length:
 -- keys in the first half stay tied to the start, the rest to the end, and
 -- everything is squeezed proportionally when the caption is shorter.
-function M.retime(comp, refDur, dur)
-  if not refDur or refDur <= 0 or refDur == dur then return end
+function M.retime(comp, refDur, dur, fromOrigin, toOrigin)
+  fromOrigin, toOrigin = fromOrigin or 0, toOrigin or 0
+  if not refDur or refDur <= 0 or (refDur == dur and fromOrigin == toOrigin) then return end
   local squeeze = math.min(1, dur / refDur)
   local half = refDur / 2
   for _, t in pairs(comp:GetToolList(false) or {}) do
@@ -330,9 +357,10 @@ function M.retime(comp, refDur, dur)
       if type(keys) == "table" then
         local moved = {}
         for time, k in pairs(keys) do
+          time = time - fromOrigin
           local nt
           if time <= half then nt = time * squeeze else nt = (dur - 1) - ((refDur - 1) - time) * squeeze end
-          nt = math.floor(nt + 0.5)
+          nt = math.floor(nt + 0.5) + toOrigin
           if type(k) == "table" then
             for _, h in ipairs({ "LH", "RH" }) do
               if type(k[h]) == "table" and k[h][1] then k[h][1] = k[h][1] * squeeze end

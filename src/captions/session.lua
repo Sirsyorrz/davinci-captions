@@ -53,6 +53,10 @@ function M.save(timeline, track, state, editor)
     words = words,
     editor = editor,
     split = state.split,
+    -- captions moved or trimmed on the timeline, and the clips placed per
+    -- track, so timeline edits are still known after a restart
+    pins = state.pins,
+    clips = state.clips,
   }))
 end
 

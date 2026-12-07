@@ -3,6 +3,7 @@ local text = require("captions.text")
 local chunk = require("captions.chunk")
 local style = require("captions.style")
 local presets = require("captions.presets")
+local sync = require("captions.sync")
 
 local M = {}
 
@@ -191,8 +192,10 @@ function M.render(resolve, project, onTick)
 end
 
 -- Everything a caption clip needs: frame range, displayed text, word times.
-function M.buildCaptions(words, captionsIdx, fps, preset)
+-- `pins`: captions the user moved or trimmed on the timeline (see sync).
+function M.buildCaptions(words, captionsIdx, fps, preset, pins)
   local placed = chunk.place(words, captionsIdx, fps, preset.layout)
+  sync.applyPins(placed, pins, math.floor(fps + 0.5))
   for _, c in ipairs(placed) do
     local display = style.displayText(c.text, preset.look)
     c.display = chunk.lineBreak(display, preset.layout.maxCharsPerLine, preset.layout.maxLines)
@@ -205,7 +208,12 @@ end
 local function captionData(c)
   local words = {}
   for _, w in ipairs(c.words) do words[#words + 1] = { text = w.text, s = w.s - c.s, e = w.e - c.s } end
-  return { text = c.text, words = words }
+  return { text = c.text, words = words, origS = c.origS or c.s }
+end
+
+local function compOrigin(comp)
+  local a = comp:GetAttrs() or {}
+  return a.COMPN_GlobalStart or 0
 end
 
 -- Fill one caption clip's comp from the preset. Used for new captions and for
@@ -218,18 +226,60 @@ function M.styleItem(item, c, preset, baseCompPath)
   style.reset(comp)
   local tool = style.textTool(comp)
   if not tool then return false, "no Text+ in caption comp" end
+  local origin = compOrigin(comp)
 
+  local data = captionData(c)
   if preset.captured then
-    style.retime(comp, preset.refFrames, dur)
+    style.retime(comp, preset.refFrames, dur, 0, origin)
+    data.captured = true
   else
     style.applyLook(tool, preset.look)
+    data.base = style.baseValues(tool)
   end
   style.setText(comp, tool, c.display)
 
   local wordTimes = {}
   for k, w in ipairs(c.words) do wordTimes[k] = w.s - c.s end
-  style.animate(comp, tool, { display = c.display, wordTimes = wordTimes }, preset.animation, preset.look, dur)
-  comp:SetData(style.DATA_KEY, captionData(c))
+  style.animate(comp, tool, { display = c.display, wordTimes = wordTimes }, preset.animation, preset.look, dur, origin)
+  data.anim = util.copy(preset.animation)
+  data.start, data.dur, data.origin = item:GetStart(), dur, origin
+  comp:SetData(style.DATA_KEY, data)
+  return true
+end
+
+-- Fit a caption's animation to its clip after it was trimmed or extended on
+-- the timeline, keeping its look and text. Moving a clip keeps the words
+-- with it; trimming leaves them where they are spoken.
+function M.refitItem(item)
+  local comp = item:GetFusionCompCount() > 0 and item:GetFusionCompByIndex(1)
+  local data = comp and comp:GetData(style.DATA_KEY)
+  if type(data) ~= "table" or not data.anim or not data.dur then return false end
+  local tool = style.textTool(comp)
+  if not tool then return false end
+  local start, dur, origin = item:GetStart(), item:GetDuration(), compOrigin(comp)
+  if start == data.start and dur == data.dur and origin == (data.origin or 0) then return true end
+  local delta = dur == data.dur and 0 or (start - (data.start or start))
+  local words, wordTimes = {}, {}
+  for k = 1, #(data.words or {}) do
+    local w = data.words[k]
+    if w then
+      local ws = math.max(0, math.min(dur - 1, w.s - delta))
+      words[#words + 1] = { text = w.text, s = ws, e = math.max(ws, math.min(dur, w.e - delta)) }
+      wordTimes[#wordTimes + 1] = ws
+    end
+  end
+  if data.captured then
+    style.retime(comp, data.dur, dur, data.origin or 0, origin)
+  else
+    style.reset(comp)
+    if data.base then style.restoreBase(tool, data.base) end
+    local display = style.getText(comp, tool) or data.text
+    local center = data.base and data.base.Center
+    local look = { size = data.base and data.base.Size or 0.05, y = type(center) == "table" and center[2] or 0.12 }
+    style.animate(comp, tool, { display = display, wordTimes = wordTimes }, data.anim, look, dur, origin)
+  end
+  data.words, data.start, data.dur, data.origin = words, start, dur, origin
+  comp:SetData(style.DATA_KEY, data)
   return true
 end
 
@@ -281,18 +331,19 @@ function M.place(project, timeline, template, captions, preset, baseCompPath, on
     local s = it and it:GetStart()
     if s then byStart[s] = it end
   end
-  local failed = 0
+  local failed, placed = 0, {}
   for i, c in ipairs(captions) do
     local item = byStart[c.s]
     if item then
       local ok = M.styleItem(item, c, preset, baseCompPath)
       if not ok then failed = failed + 1 end
+      placed[#placed + 1] = { id = item:GetUniqueId(), s = item:GetStart(), e = item:GetEnd(), origS = c.origS or c.s, key = sync.key(c.text) }
     else
       failed = failed + 1
     end
     if onProgress then onProgress(i, #captions) end
   end
-  return track, failed
+  return track, failed, placed
 end
 
 function M.captionTracks(timeline)
@@ -331,7 +382,7 @@ function M.restyleItem(item, preset, baseCompPath)
     if src then w.s, w.e = start + src.s, start + src.e end
   end
   timing.fillGaps(edited, fallback)
-  local c = { text = data.text or flat, s = start, e = start + dur, words = edited }
+  local c = { text = data.text or flat, s = start, e = start + dur, words = edited, origS = data.origS }
   local display = style.displayText(flat, preset.look)
   c.display = chunk.lineBreak(display, preset.layout.maxCharsPerLine, preset.layout.maxLines)
   return M.styleItem(item, c, preset, baseCompPath)
@@ -362,36 +413,106 @@ function M.captionItems(timeline, track, range)
   return out
 end
 
--- Make a caption track match `captions`. Clips whose caption is unchanged
--- (same start, end within a frame or two, same text) are only restyled, so
--- Inspector edits survive; the rest are removed and placed again.
+-- { id, s, e } for clips on a track: all of them, or with `frame` only the
+-- `radius` clips either side of it (cheap enough to run every half second).
+function M.observe(timeline, track, frame, radius)
+  local list = timeline:GetItemListInTrack("video", track) or {}
+  local first, last = 1, #list
+  if frame then
+    local k = sync.bisect(list, frame, function(it) return it:GetStart() end)
+    first, last = math.max(1, k - radius), math.min(#list, k + radius)
+  end
+  local out = {}
+  for i = first, last do
+    local it = list[i]
+    out[#out + 1] = { id = it:GetUniqueId(), s = it:GetStart(), e = it:GetEnd(), item = it }
+  end
+  local window
+  if frame and #out > 0 then
+    window = { s = first == 1 and -math.huge or out[1].s, e = last == #list and math.huge or out[#out].e }
+  end
+  return out, window, #list
+end
+
+function M.itemIds(timeline, track)
+  local ids = {}
+  for _, it in ipairs(timeline:GetItemListInTrack("video", track) or {}) do ids[it:GetUniqueId()] = it end
+  return ids
+end
+
+-- Make a caption track match `captions`. The timeline wins for captions
+-- whose text is unchanged: their clips stay where the user left them (moved,
+-- trimmed or not) and are only restyled, which also keeps Inspector edits.
+-- Clips whose line was split, merged, reworded or removed are replaced, and
+-- the new ones are fitted around the clips that stayed.
 function M.update(project, timeline, track, template, captions, preset, baseCompPath, range, onProgress)
   local existing = M.captionItems(timeline, track, range)
-  local byStart = {}
-  for _, x in ipairs(existing) do byStart[x.s] = x end
-  local keep, add, nextStarts = {}, {}, {}
-  for i, c in ipairs(captions) do
-    local x = byStart[c.s]
-    if x and not x.used and x.data.text == c.text and math.abs(x.e - c.e) <= 2 then
-      x.used = true
-      keep[#keep + 1] = x
+  local fps = M.fps(timeline)
+  local reach = math.floor(10 * fps)
+  local byText = {}
+  for _, x in ipairs(existing) do
+    local list = byText[x.data.text]
+    if not list then list = {} byText[x.data.text] = list end
+    list[#list + 1] = x
+  end
+  local add, keep = {}, {}
+  for _, c in ipairs(captions) do
+    local best, bestD
+    for _, x in ipairs(byText[c.text] or {}) do
+      local d = math.abs(x.s - c.s)
+      if not x.used and d <= reach and (not bestD or d < bestD) then best, bestD = x, d end
+    end
+    if best then
+      best.used, best.caption = true, c
+      keep[#keep + 1] = best
     else
       add[#add + 1] = c
-      nextStarts[#add] = captions[i + 1] and captions[i + 1].s or math.huge
     end
   end
-  local remove = {}
+  local remove, removedIds = {}, {}
   for _, x in ipairs(existing) do
-    if not x.used then remove[#remove + 1] = x.item end
+    if not x.used then
+      remove[#remove + 1] = x.item
+      removedIds[#removedIds + 1] = x.item:GetUniqueId()
+    end
   end
   if #remove > 0 then timeline:DeleteClips(remove, false) end
+
+  -- new captions go in the gaps the kept clips leave
+  table.sort(keep, function(a, b) return a.s < b.s end)
+  local fitted, nextStarts, skipped = {}, {}, 0
+  local k = 1
+  for i, c in ipairs(add) do
+    while keep[k] and keep[k].e <= c.s do k = k + 1 end
+    local s, e = c.s, c.e
+    if keep[k] and keep[k].s <= s then s = keep[k].e end
+    local limit = add[i + 1] and add[i + 1].s or math.huge
+    for j = k, #keep do
+      if keep[j].s >= s then
+        limit = math.min(limit, keep[j].s)
+        break
+      end
+    end
+    e = math.min(e, limit)
+    if e > s then
+      c.s, c.e = s, e
+      fitted[#fitted + 1] = c
+      nextStarts[#fitted] = limit
+    else
+      skipped = skipped + 1
+    end
+  end
+
   local restyled, failed = 0, 0
+  local kept = {}
   for _, x in ipairs(keep) do
     if M.restyleItem(x.item, preset, baseCompPath) then restyled = restyled + 1 else failed = failed + 1 end
+    kept[#kept + 1] = { id = x.item:GetUniqueId(), s = x.s, e = x.e, origS = x.caption.origS or x.caption.s, key = sync.key(x.caption.text) }
   end
-  local _, placeFailed = M.place(project, timeline, template, add, preset, baseCompPath, onProgress, track, nextStarts)
+  local _, placeFailed, placed = M.place(project, timeline, template, fitted, preset, baseCompPath, onProgress, track, nextStarts)
   if type(placeFailed) == "string" then return nil, placeFailed end
-  return { restyled = restyled, added = #add, removed = #remove, failed = failed + (placeFailed or 0) }
+  return { restyled = restyled, added = #fitted, removed = #remove, failed = failed + (placeFailed or 0) + skipped,
+    placed = placed or {}, kept = kept, removedIds = removedIds }
 end
 
 -- Save the selected caption's comp as the look and animation of a preset.

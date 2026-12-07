@@ -4,6 +4,7 @@ local timing = require("captions.timing")
 local chunk = require("captions.chunk")
 local whisper = require("captions.whisper")
 local rapi = require("captions.resolve")
+local sync = require("captions.sync")
 
 local M = {}
 
@@ -93,7 +94,7 @@ end
 function M.captions(timeline, state, editorText, preset)
   local words, caps = chunk.fromEditorText(editorText, state.words)
   if #caps == 0 then return nil, "There are no captions to place" end
-  local captions = rapi.buildCaptions(words, caps, rapi.fps(timeline), preset)
+  local captions = rapi.buildCaptions(words, caps, rapi.fps(timeline), preset, state.pins)
   local range = rapi.markRange(timeline)
   if range then
     local inside = {}
@@ -114,8 +115,9 @@ function M.generate(resolve, project, timeline, state, editorText, preset, onPro
   captions, err = M.captions(timeline, state, editorText, preset)
   if not captions then return nil, err end
   resolve:OpenPage("edit")
-  local track, failed = rapi.place(project, timeline, template, captions, preset, a.base, onProgress)
+  local track, failed, placed = rapi.place(project, timeline, template, captions, preset, a.base, onProgress)
   if not track then return nil, failed end
+  sync.record(state, track, placed)
   return track, failed, #captions
 end
 
@@ -127,7 +129,66 @@ function M.update(resolve, project, timeline, track, state, editorText, preset, 
   local captions, range = M.captions(timeline, state, editorText, preset)
   if not captions then return nil, range end
   resolve:OpenPage("edit")
-  return rapi.update(project, timeline, track, template, captions, preset, a.base, range, onProgress)
+  local r, uerr = rapi.update(project, timeline, track, template, captions, preset, a.base, range, onProgress)
+  if not r then return nil, uerr end
+  local records = sync.records(state, track)
+  for _, id in ipairs(r.removedIds) do records[id] = nil end
+  sync.record(state, track, r.kept)
+  sync.record(state, track, r.placed)
+  return r
+end
+
+-- Catch up with what the user did to recorded caption clips on the
+-- timeline. With `frame`, only clips near it are checked (fast); without, the
+-- whole track. Deleted clips are forgotten, moved or trimmed ones pinned and
+-- their animation refitted. A track that lost all its recorded clips was
+-- cleared or removed, so it is forgotten without touching the list.
+function M.reconcile(timeline, state, frame, radius)
+  local result = { deleted = {}, changed = {}, cleared = {} }
+  for trackKey, records in pairs(state.clips or {}) do
+    local track = tonumber(trackKey)
+    if track and next(records) then
+      local observed, window, count = rapi.observe(timeline, track, frame, radius or 8)
+      local missing, changed = sync.diff(records, observed, window)
+      local byId = {}
+      for _, o in ipairs(observed) do byId[o.id] = o.item end
+      if #missing > 0 then
+        local present = count > 0 and rapi.itemIds(timeline, track) or {}
+        local gone = {}
+        for _, m in ipairs(missing) do
+          local it = present[m.id]
+          if it then
+            -- moved out of the window: a change, not a deletion
+            local s, e = it:GetStart(), it:GetEnd()
+            if s ~= m.rec.s or e ~= m.rec.e then
+              byId[m.id] = it
+              changed[#changed + 1] = { id = m.id, rec = m.rec, s = s, e = e }
+            end
+          else
+            gone[#gone + 1] = m
+          end
+        end
+        local total = 0
+        for _ in pairs(records) do total = total + 1 end
+        if #gone > 0 and #gone == total then
+          state.clips[trackKey] = nil
+          result.cleared[#result.cleared + 1] = track
+          gone, changed = {}, {}
+        end
+        for _, m in ipairs(gone) do
+          records[m.id] = nil
+          sync.unpin(state, m.rec)
+          result.deleted[#result.deleted + 1] = m.rec
+        end
+      end
+      for _, c in ipairs(changed) do
+        sync.pin(state, c.rec, c.s, c.e)
+        if byId[c.id] then rapi.refitItem(byId[c.id]) end
+        result.changed[#result.changed + 1] = c.rec
+      end
+    end
+  end
+  return result
 end
 
 return M
