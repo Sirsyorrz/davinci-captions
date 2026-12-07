@@ -167,7 +167,8 @@ function M.fromEditorText(editor, words)
     if src then w.s, w.e, w.seg = src.s, src.e, src.seg end
   end
   timing.fillGaps(edited, fallback)
-  return edited, captions
+  -- map: edited word index -> index in `words` it was matched to
+  return edited, captions, map
 end
 
 -- Final frame ranges. Captions hold a little past their last word, and short

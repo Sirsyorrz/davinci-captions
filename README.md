@@ -45,7 +45,7 @@ How long each caption stays up is set on the Style tab: **Hold after** (seconds 
 - Change a caption's words in the Inspector and that line in the list changes to match.
 - Delete a caption clip and its line is removed from the list.
 - Move or trim a caption clip and its animation is refitted to the new length straight away. The new timing is remembered, so Apply to track and the list keep it.
-- Add a Text+ to a caption track yourself (from the Effects library, or by copying a caption clip) for something the subtitles missed, and it is added to the list as its own caption, at its place in time. Apply to track restyles it with the preset but keeps its text, position and length, and Re-split never merges it with other lines. Apply only ever replaces or removes clips this tool placed.
+- Add a Text+ to a caption track yourself (from the Effects library, or by copying a caption clip) for something the subtitles missed, and it is added to the list as its own caption, at its place in time. Apply to track never restyles, moves or removes it: it stays exactly as you made it (look, animation, timing). Its text stays in sync both ways: edit it in the Inspector and the line changes, edit the line in the list and the clip's text changes. Re-split never merges it with other lines, and deleting its line from the list doesn't delete the clip (delete the clip on the timeline for that). Apply only ever replaces or removes clips this tool placed.
 
 Moves and trims are only noticed near the playhead while the window is open, and the whole track is checked when you press Generate or Apply or open the window, so edits made while it was closed are picked up too.
 

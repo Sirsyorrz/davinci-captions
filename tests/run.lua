@@ -425,11 +425,41 @@ do
     if state.words[c.first].text == "hello" then alone = state.words[c.last].text == "there" and c.first > 1 and state.words[c.first - 1].seg ~= "m:h1" end
   end
   check("re-split keeps hand-made caption whole", alone)
+  -- text syncs both ways at Apply, and the clip is never handed to update
+  local function syncOnce(editorText)
+    local t, skip, synced = pipeline.syncManual(tl, state, editorText)
+    local ls = {}
+    for line in (t .. "\n"):gmatch("([^\n]*)\n") do ls[#ls + 1] = line end
+    local k = 0
+    for _ in pairs(skip) do k = k + 1 end
+    return t, ls, skip, synced, k
+  end
+  local hand = tracks[2][17]
+  local tool17 = hand.comp:GetToolList(false, "TextPlus")[1]
+  tool17.SetInput = function(self, id, v) if id == "StyledText" then self.text = v end end
+  tool17.GetInput = function(self, id) if id == "StyledText" then return self.text end end
+  tool17.text = "hello there"
+  local t1, ls1, skip1, n1, k1 = syncOnce(newText)
+  check("manual: nothing to sync", n1 == 0 and k1 == 1 and skip1[16] and ls1[16] == "hello there")
+  tool17.text = "hello there friend"
+  local t2, ls2, _, n2 = syncOnce(t1)
+  check("manual: inspector edit updates the line", n2 == 1 and ls2[16] == "hello there friend" and ls2[17] == "w16", ls2[16])
+  ls2[16] = "hullo there friend"
+  local t3, ls3, _, n3 = syncOnce(table.concat(ls2, "\n"))
+  check("manual: list edit updates the clip", n3 == 1 and tool17.text == "hullo there friend" and ls3[16] == "hullo there friend", tool17.text)
+  ls3[16] = "completely different words"
+  local t4, _, skip4, n4 = syncOnce(table.concat(ls3, "\n"))
+  check("manual: rewritten line still found", n4 == 1 and skip4[16] and tool17.text == "completely different words", tool17.text)
+  local ls5 = {}
+  for line in (t4 .. "\n"):gmatch("([^\n]*)\n") do if line ~= "completely different words" then ls5[#ls5 + 1] = line end end
+  local _, ls6, skip6 = syncOnce(table.concat(ls5, "\n"))
+  check("manual: deleted line comes back", ls6[16] == "completely different words" and skip6[16] and #ls6 == 31, ls6[16])
+  hand = tracks[2][17]
   -- deleting it drops its words too
   table.remove(tracks[2], 17)
   res = pipeline.reconcile(tl, state)
   local left = 0
-  for _, w in ipairs(state.words) do if w.seg == "m:h1" then left = left + 1 end end
+  for _, w in ipairs(state.words) do if type(w.seg) == "string" then left = left + 1 end end
   check("deleting hand-made caption drops its words", #res.deleted == 1 and left == 0)
 end
 

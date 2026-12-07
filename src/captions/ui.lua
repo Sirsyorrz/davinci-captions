@@ -837,7 +837,12 @@ function M.run(resolve, fu)
         if not i or not sameWords(lines[i], data.text) then return end
         local flat = text.trim((now:gsub("%s+", " ")))
         lines[i] = flat
-        sync.rekey(state, sync.key(data.text), c.origS, sync.key(flat))
+        local rec = pipeline.findRecord(state, item:GetUniqueId())
+        if rec and rec.seg then
+          pipeline.setManualText(state, rec, flat)
+        else
+          sync.rekey(state, sync.key(data.text), c.origS, sync.key(flat))
+        end
         setEditorText(table.concat(lines, "\n"))
         data.text = flat
         comp:SetData(style.DATA_KEY, data)
@@ -1145,8 +1150,14 @@ function M.run(resolve, fu)
       catchUp(tl)
       local r, err = pipeline.update(resolve, project, tl, track, state, itm.Editor.PlainText, current)
       if not r then return status("Error: " .. tostring(err)) end
+      if r.editor and r.editor ~= itm.Editor.PlainText then setEditorText(r.editor) end
       saveSession(tl)
+      editorInfo()
       local parts = { string.format("Updated V%d: %d restyled", track, r.restyled) }
+      if r.handMade > 0 then
+        parts[#parts + 1] = string.format("%d of your own Text+ left as you made them%s", r.handMade,
+          r.synced > 0 and string.format(" (%d with text synced)", r.synced) or "")
+      end
       if r.removed > 0 or r.added > 0 then
         parts[#parts + 1] = string.format("%d changed captions replaced by %d new ones", r.removed, r.added)
       end

@@ -6,6 +6,7 @@ local whisper = require("captions.whisper")
 local rapi = require("captions.resolve")
 local sync = require("captions.sync")
 local text = require("captions.text")
+local style = require("captions.style")
 
 local M = {}
 
@@ -128,16 +129,30 @@ function M.update(resolve, project, timeline, track, state, editorText, preset, 
   local a = M.assets()
   local template, err = rapi.ensureTemplate(project, a.drb)
   if not template then return nil, err end
-  local captions, range = M.captions(timeline, state, editorText, preset)
-  if not captions then return nil, range end
+  local skip, synced
+  editorText, skip, synced = M.syncManual(timeline, state, editorText)
+  local all, range = M.captions(timeline, state, editorText, preset)
+  if not all then return nil, range end
+  local captions = {}
+  for _, c in ipairs(all) do
+    if not skip[c.line] then captions[#captions + 1] = c end
+  end
   resolve:OpenPage("edit")
   local records = sync.records(state, track)
-  local owned = next(records) and records or nil
+  local owned
+  if next(records) then
+    owned = {}
+    for id, rec in pairs(records) do
+      if not rec.seg then owned[id] = rec end
+    end
+  end
   local r, uerr = rapi.update(project, timeline, track, template, captions, preset, a.base, range, onProgress, owned)
   if not r then return nil, uerr end
   for _, id in ipairs(r.removedIds) do records[id] = nil end
   sync.record(state, track, r.kept)
   sync.record(state, track, r.placed)
+  r.editor, r.synced, r.handMade = editorText, synced, 0
+  for _ in pairs(skip) do r.handMade = r.handMade + 1 end
   return r
 end
 
@@ -222,6 +237,27 @@ local function spreadWords(flat, s, e)
   return out
 end
 
+local function splitLines(editorText)
+  local lines = {}
+  for line in (editorText .. "\n"):gmatch("([^\n]*)\n") do lines[#lines + 1] = line end
+  if lines[#lines] == "" and #lines > 1 then table.remove(lines) end
+  return lines
+end
+
+-- Line number of each caption; lines without words aren't captions, the
+-- same rule chunk.fromEditorText uses.
+function M.captionLines(lines)
+  local lineOf = {}
+  for i, line in ipairs(lines) do
+    if #text.words(line) > 0 then lineOf[#lineOf + 1] = i end
+  end
+  return lineOf
+end
+
+local function flatten(s)
+  return table.concat(text.words(s or ""), " ")
+end
+
 -- Turn clips found by M.reconcile into captions: a line in the list where
 -- their time falls, words spread over the clip, and a pin holding it where
 -- it is. Returns the new editor text, how many were added and the ids of
@@ -230,22 +266,13 @@ function M.adopt(state, editorText, found)
   local noText = {}
   if #found == 0 then return editorText, 0, noText end
   local words, caps = chunk.fromEditorText(editorText, state.words)
-  local lines = {}
-  for line in (editorText .. "\n"):gmatch("([^\n]*)\n") do lines[#lines + 1] = line end
-  if lines[#lines] == "" and #lines > 1 then table.remove(lines) end
-  -- line number of each caption (blank lines don't make captions)
-  local lineOf, k = {}, 0
-  for i, line in ipairs(lines) do
-    if line:match("%S") then
-      k = k + 1
-      lineOf[k] = i
-    end
-  end
+  local lines = splitLines(editorText)
+  local lineOf = M.captionLines(lines)
   local adds = {}
   for _, f in ipairs(found) do
     local _, _, raw = rapi.clipText(f.item)
     if not raw then noText[#noText + 1] = f.id end
-    local flat = raw and table.concat(text.words(raw), " ") or ""
+    local flat = flatten(raw)
     if flat ~= "" then
       local before
       for ci, c in ipairs(caps) do
@@ -282,6 +309,144 @@ function M.adopt(state, editorText, found)
   end
   if #adds == 0 then return editorText, 0, noText end
   return table.concat(lines, "\n"), #adds, noText
+end
+
+-- Clips the user made (adopted by M.adopt): { track, id, rec }.
+local function handMade(state)
+  local out = {}
+  for trackKey, records in pairs(state.clips or {}) do
+    for id, rec in pairs(records) do
+      if rec.seg then out[#out + 1] = { track = tonumber(trackKey), id = id, rec = rec } end
+    end
+  end
+  return out
+end
+
+function M.findRecord(state, id)
+  for trackKey, records in pairs(state.clips or {}) do
+    if records[id] then return records[id], tonumber(trackKey) end
+  end
+end
+
+-- New words for a hand-made caption, spread over its clip as first placed
+-- (its pin moves them to where the clip is now), and its pin and record
+-- moved to the new text.
+function M.setManualText(state, rec, flat)
+  local spread = spreadWords(flat, rec.origS, rec.origS + math.max(1, rec.e - rec.s))
+  local out, done = {}, false
+  for _, w in ipairs(state.words) do
+    if w.seg == rec.seg then
+      if not done then
+        for _, n in ipairs(spread) do out[#out + 1] = { text = n.text, s = n.s, e = n.e, seg = rec.seg } end
+        done = true
+      end
+    else
+      out[#out + 1] = w
+    end
+  end
+  state.words = out
+  local key = sync.key(flat)
+  if key ~= rec.key then sync.rekey(state, rec.key, rec.origS, key) end
+  return spread
+end
+
+-- Which caption (index into the list's captions) each hand-made clip's
+-- words ended up in. A line rewritten so none of its words match is found
+-- as the one line between the captions either side of it.
+local function handMadeCaptions(state, editorText)
+  local _, caps, map = chunk.fromEditorText(editorText, state.words)
+  local capOfState = {}
+  for k, c in ipairs(caps) do
+    for i = c.first, c.last do
+      if map and map[i] then capOfState[map[i]] = k end
+    end
+  end
+  local ranges = {}
+  for j, w in ipairs(state.words) do
+    if type(w.seg) == "string" then
+      local r = ranges[w.seg] or { first = j }
+      r.last = j
+      ranges[w.seg] = r
+    end
+  end
+  local out = {}
+  for seg, r in pairs(ranges) do
+    local k
+    for j = r.first, r.last do
+      if capOfState[j] then k = capOfState[j] break end
+    end
+    if not k then
+      local before, after = 0, #caps + 1
+      for j = r.first - 1, 1, -1 do
+        if capOfState[j] then before = capOfState[j] break end
+      end
+      for j = r.last + 1, #state.words do
+        if capOfState[j] then after = capOfState[j] break end
+      end
+      if after - before == 2 then k = before + 1 end
+    end
+    out[seg] = k
+  end
+  return out
+end
+
+-- Before Apply: hand-made clips stay as the user made them, so their text
+-- is synced instead of restyled. A clip edited in the Inspector updates its
+-- line; a line edited in the list updates the clip's text (nothing else on
+-- it). A line deleted from the list comes back, since the clip is still
+-- there. Returns the new editor text, the set of caption indexes that are
+-- hand-made (Apply leaves those alone) and how many were synced.
+function M.syncManual(timeline, state, editorText)
+  local manual = handMade(state)
+  if #manual == 0 then return editorText, {}, 0 end
+  local byTrack = {}
+  local function itemFor(m)
+    byTrack[m.track] = byTrack[m.track] or rapi.itemIds(timeline, m.track)
+    return byTrack[m.track][m.id]
+  end
+  local capOf = handMadeCaptions(state, editorText)
+  local readd = {}
+  for _, m in ipairs(manual) do
+    local item = itemFor(m)
+    if item and not capOf[m.rec.seg] then
+      sync.records(state, m.track)[m.id] = nil
+      sync.unpin(state, m.rec)
+      M.dropWords(state, m.rec.seg)
+      readd[#readd + 1] = { item = item, id = m.id, s = item:GetStart(), e = item:GetEnd(), track = m.track }
+    end
+  end
+  if #readd > 0 then
+    editorText = M.adopt(state, editorText, readd)
+    manual = handMade(state)
+    capOf = handMadeCaptions(state, editorText)
+  end
+  local lines = splitLines(editorText)
+  local lineOf = M.captionLines(lines)
+  local skip, synced = {}, 0
+  for _, m in ipairs(manual) do
+    local k = capOf[m.rec.seg]
+    local item = itemFor(m)
+    if k and item and lineOf[k] then
+      skip[k] = true
+      local comp, tool, raw = rapi.clipText(item)
+      local clipFlat, lineFlat = flatten(raw), flatten(lines[lineOf[k]])
+      local data = comp and comp:GetData(style.DATA_KEY)
+      if clipFlat ~= "" and sync.key(clipFlat) ~= m.rec.key then
+        lines[lineOf[k]] = clipFlat
+        M.setManualText(state, m.rec, clipFlat)
+        synced = synced + 1
+      elseif lineFlat ~= "" and sync.key(lineFlat) ~= m.rec.key and tool then
+        style.setText(comp, tool, text.trim(lines[lineOf[k]]))
+        M.setManualText(state, m.rec, lineFlat)
+        synced = synced + 1
+      end
+      if type(data) == "table" and synced > 0 then
+        data.text = flatten(lines[lineOf[k]])
+        comp:SetData(style.DATA_KEY, data)
+      end
+    end
+  end
+  return table.concat(lines, "\n"), skip, synced
 end
 
 return M

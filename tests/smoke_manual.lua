@@ -63,6 +63,8 @@ local ok, err = pcall(function()
   local fresh = addClip(lastEnd + 30, 60)
   local fc = fresh:GetFusionCompByIndex(1)
   style.setText(fc, style.textTool(fc), "made by hand")
+  style.textTool(fc):SetInput("Font", "Open Sans")
+  style.textTool(fc):SetInput("Size", 0.09)
   local copy = addClip(lastEnd + 120, 60)
   local cc = copy:GetFusionCompByIndex(1)
   cc:SetData(style.DATA_KEY, items[2].data)
@@ -85,11 +87,25 @@ local ok, err = pcall(function()
   for _, it in ipairs(after) do ids[it:GetUniqueId()] = it end
   print("clips now", #after, "| fresh kept", ids[fresh:GetUniqueId()] ~= nil, "copy kept", ids[copy:GetUniqueId()] ~= nil,
     "edited kept", ids[edited:GetUniqueId()] ~= nil)
-  local fd = fresh:GetFusionCompByIndex(1):GetData(style.DATA_KEY)
-  print("comps on fresh clip", fresh:GetFusionCompCount())
-  print("fresh restyled", type(fd) == "table" and fd.anim ~= nil, "at", fresh:GetStart(), "-", fresh:GetEnd())
+  local function look(item)
+    local c = item:GetFusionCompByIndex(1)
+    local t = style.textTool(c)
+    return t:GetInput("Font"), t:GetInput("Size"), (style.getText(c, t):gsub("\n", " / "))
+  end
+  print("fresh after apply (want Open Sans 0.09):", look(fresh), "| at", fresh:GetStart(), "-", fresh:GetEnd())
+
+  -- edit the hand-made line in the list, and the copy in the Inspector
+  local edits = {}
+  for l in (itm.Editor.PlainText .. "\n"):gmatch("([^\n]*)\n") do
+    edits[#edits + 1] = l == "made by hand" and "made by hand then fixed in the list" or l
+  end
+  itm.Editor.PlainText = table.concat(edits, "\n")
+  style.setText(ec, style.textTool(ec), "copied then edited again")
   fire("Restyle", "Clicked")
   print("apply again:", itm.Status.Text, "| clips", #(tl:GetItemListInTrack("video", track) or {}))
+  print("fresh now:", look(fresh))
+  list = lines(itm.Editor.PlainText)
+  print("list has inspector edit", has(list, "copied then edited again"), "| list keeps list edit", has(list, "made by hand then fixed in the list"))
 
   -- custom animation: keyframe the hand-made clip, capture it, apply
   local comp = fresh:GetFusionCompByIndex(1)

@@ -253,7 +253,7 @@ end
 function M.refitItem(item)
   local comp = item:GetFusionCompCount() > 0 and item:GetFusionCompByIndex(1)
   local data = comp and comp:GetData(style.DATA_KEY)
-  if type(data) ~= "table" or not data.anim or not data.dur then return false end
+  if type(data) ~= "table" or not data.anim or not data.dur or data.handMade then return false end
   local tool = style.textTool(comp)
   if not tool then return false end
   local start, dur, origin = item:GetStart(), item:GetDuration(), compOrigin(comp)
@@ -392,7 +392,10 @@ function M.restyle(timeline, track, preset, baseCompPath, onProgress)
   local items = timeline:GetItemListInTrack("video", track) or {}
   local done = 0
   for i, item in ipairs(items) do
-    if M.restyleItem(item, preset, baseCompPath) then done = done + 1 end
+    local comp = item:GetFusionCompCount() > 0 and item:GetFusionCompByIndex(1)
+    local data = comp and comp:GetData(style.DATA_KEY)
+    local mine = not (type(data) == "table" and data.handMade)
+    if mine and M.restyleItem(item, preset, baseCompPath) then done = done + 1 end
     if onProgress then onProgress(i, #items) end
   end
   return done
@@ -554,7 +557,7 @@ function M.adoptItem(item, flat, words)
   local old = comp:GetData(style.DATA_KEY)
   old = type(old) == "table" and old or {}
   comp:SetData(style.DATA_KEY, {
-    text = flat, words = words, origS = item:GetStart(),
+    text = flat, words = words, origS = item:GetStart(), handMade = true,
     anim = old.anim, base = old.base, captured = old.captured,
     start = item:GetStart(), dur = item:GetDuration(), origin = compOrigin(comp),
   })
