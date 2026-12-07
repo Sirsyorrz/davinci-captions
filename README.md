@@ -38,10 +38,10 @@ How long each caption stays up is set on the Style tab: **Hold after** (seconds 
 
 **Apply to track** brings an existing caption track in line with the Captions list and the current preset. Captions whose text you didn't change stay exactly where they are on the timeline (including any you moved or trimmed) and are only restyled, so text edited in the Inspector stays too. Lines you split, merged or reworded are rebuilt and fitted around them. With In/Out set it only touches that range.
 
-**Preview on the timeline at the playhead** (top of the Style tab) puts one caption on a Caption Preview track at the playhead and updates it as you change settings or switch presets. The track is removed when you close the window. Each colour has a swatch that opens a colour picker (basic colours, recent picks, hue/saturation/brightness and RGB sliders, hex); the hex box next to it works too.
+**Preview on the timeline at the playhead** (top of the Style tab) puts one caption on a Caption Preview track at the playhead and updates it as you change settings or switch presets. The track is removed when you close the window. Each colour has a swatch that opens a colour picker: drag in the square for saturation and brightness, pick the hue on the bar under it, or type hex or RGB. Basic colours and your recent picks sit below. The hex box next to the swatch works too.
 
 **The list follows the timeline:**
-- The caption under the playhead is selected in the Captions list.
+- The caption under the playhead is highlighted in yellow in the Captions list and kept in the middle of the view (between captions, the previous one stays highlighted).
 - Change a caption's words in the Inspector and that line in the list changes to match.
 - Delete a caption clip and its line is removed from the list.
 - Move or trim a caption clip and its animation is refitted to the new length straight away. The new timing is remembered, so Apply to track and the list keep it.

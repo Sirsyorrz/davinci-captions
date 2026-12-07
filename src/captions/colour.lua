@@ -56,4 +56,60 @@ do
   end
 end
 
+local function le32(n)
+  return string.char(n % 256, math.floor(n / 256) % 256, math.floor(n / 65536) % 256, math.floor(n / 16777216) % 256)
+end
+
+-- 24-bit BMP from `pixel(x, y) -> r, g, b` (x, y from 0, y down).
+function M.bmp(w, h, pixel)
+  local pad = (4 - (w * 3) % 4) % 4
+  local padding = string.rep("\0", pad)
+  local rows = {}
+  local char = string.char
+  for y = h - 1, 0, -1 do
+    local row = {}
+    for x = 0, w - 1 do
+      local r, g, b = pixel(x, y)
+      row[x + 1] = char(b, g, r)
+    end
+    rows[#rows + 1] = table.concat(row) .. padding
+  end
+  local data = table.concat(rows)
+  local header = "BM" .. le32(54 + #data) .. le32(0) .. le32(54)
+    .. le32(40) .. le32(w) .. le32(h) .. string.char(1, 0, 24, 0) .. le32(0) .. le32(#data)
+    .. le32(2835) .. le32(2835) .. le32(0) .. le32(0)
+  return header .. data
+end
+
+-- Saturation (left to right) by brightness (top to bottom) for hue `h`,
+-- with a ring at saturation `s`, brightness `v` (0-100).
+function M.svField(h, w, ht, s, v)
+  local hr, hg, hb = M.hsvToRgb(h, 100, 100)
+  local mx, my = (s / 100) * (w - 1), (1 - v / 100) * (ht - 1)
+  local ringOut, ringIn = 9.5 ^ 2, 5.5 ^ 2
+  local dark = v > 60 and s < 50
+  return M.bmp(w, ht, function(x, y)
+    local dx, dy = x - mx, y - my
+    local d = dx * dx + dy * dy
+    if d <= ringOut and d >= ringIn then
+      if d >= 8.3 ^ 2 or d <= 6.7 ^ 2 then return 30, 30, 30 end
+      if dark then return 30, 30, 30 end
+      return 255, 255, 255
+    end
+    local sat = x / (w - 1)
+    local val = 1 - y / (ht - 1)
+    local r = (255 + (hr - 255) * sat) * val
+    local g = (255 + (hg - 255) * sat) * val
+    local b = (255 + (hb - 255) * sat) * val
+    return math.floor(r + 0.5), math.floor(g + 0.5), math.floor(b + 0.5)
+  end)
+end
+
+-- Saturation and brightness (0-100) for a point in a w x h field.
+function M.svAt(x, y, w, h)
+  local s = math.max(0, math.min(1, x / math.max(1, w - 1)))
+  local v = math.max(0, math.min(1, 1 - y / math.max(1, h - 1)))
+  return math.floor(s * 100 + 0.5), math.floor(v * 100 + 0.5)
+end
+
 return M

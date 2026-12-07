@@ -306,6 +306,16 @@ do
   end end end
   check("round trip", ok)
   check("palette size", #colour.PALETTE == 48, #colour.PALETTE)
+  local bmp = colour.bmp(3, 2, function(x, y) return x * 100, y * 100, 7 end)
+  check("bmp size", #bmp == 54 + 2 * 12 and bmp:sub(1, 2) == "BM", #bmp)
+  -- bottom-up rows: first stored pixel is (0, 1)
+  check("bmp pixel order", bmp:byte(55) == 7 and bmp:byte(56) == 100 and bmp:byte(57) == 0)
+  local field = colour.svField(120, 64, 40, 50, 50)
+  check("sv field size", #field == 54 + 40 * 64 * 3)
+  local s1, v1 = colour.svAt(0, 0, 64, 40)
+  local s2, v2 = colour.svAt(63, 39, 64, 40)
+  check("sv corners", s1 == 0 and v1 == 100 and s2 == 100 and v2 == 0)
+  check("sv clamps", select(1, colour.svAt(-10, 0, 64, 40)) == 0 and select(1, colour.svAt(500, 0, 64, 40)) == 100)
 end
 
 do

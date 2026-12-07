@@ -91,6 +91,15 @@ end
 function M.run(resolve, fu)
   local ui = fu.UIManager
   local disp = bmd.UIDispatcher(ui)
+  -- Events from windows owned by other scripts reach every dispatcher, and
+  -- Resolve's Dispatch errors on unknown windows, which ends RunLoop.
+  local dispatch = type(disp) == "table" and disp.Dispatch
+  if type(dispatch) == "function" then
+    rawset(disp, "Dispatch", function(self, ev)
+      if ev and ev.window and type(self._data) == "table" and rawget(self._data, ev.window) == nil then return end
+      return dispatch(self, ev)
+    end)
+  end
   local settings = loadSettings()
   local fonts = {}
   for family, styles in pairs(fu.FontManager:GetFontList() or {}) do
@@ -110,35 +119,11 @@ function M.run(resolve, fu)
   local function L(text, w) return ui:Label({ Text = text, Weight = 0, MinimumSize = { w or 90, 0 } }) end
   local function row(...) return ui:HGroup({ Weight = 0 }, { ... }) end
 
-  -- Style tab columns: fixed widths so the rows line up
-  local C1, C2, C3, C4 = 110, 190, 84, 104
-  local function sized(props, w)
-    props.MinimumSize, props.MaximumSize, props.Weight = { w, 0 }, { w, 16777215 }, 0
-    return props
-  end
-  local function SL(text, w, tip) return ui:Label(sized({ Text = text, ToolTip = tip }, w or C1)) end
-  local function dbl(id, min, max, step, decimals, w, tip)
-    return ui:DoubleSpinBox(sized({ ID = id, Minimum = min, Maximum = max, SingleStep = step, Decimals = decimals or 3, ToolTip = tip }, w or C4))
-  end
-  local function int(id, min, max, w, tip) return ui:SpinBox(sized({ ID = id, Minimum = min, Maximum = max, ToolTip = tip }, w or C4)) end
-  local function combo(id, w) return ui:ComboBox(sized({ ID = id }, w or C2)) end
-  local function check(id, label, w, tip) return ui:CheckBox(sized({ ID = id, Text = label, ToolTip = tip }, w or C1)) end
-  local function hex(id)
-    return ui:HGroup({ Weight = 0 }, {
-      ui:Button(sized({ ID = id .. "Swatch", Text = "", ToolTip = "Pick a colour", MinimumSize = { 34, 22 }, MaximumSize = { 34, 22 } }, 34)),
-      ui:LineEdit(sized({ ID = id, ToolTip = "Colour as hex, e.g. #FFD400" }, C2 - 40)),
-    })
-  end
-  local function srow(...)
-    local children = { ... }
-    children[#children + 1] = ui:HGap(0, 1)
-    return ui:HGroup({ Weight = 0 }, children)
-  end
-  local function heading(t) return ui:Label({ Text = "<b>" .. t .. "</b>", Weight = 0, MinimumSize = { 0, 26 } }) end
-
   local captionsPage = ui:VGroup({
-    ui:Label({ Text = "One caption per line. Move line breaks to merge or split captions, fix words freely; timing follows the words. Captions you delete, move or trim on the timeline are updated here too.", WordWrap = true, Weight = 0 }),
-    ui:TextEdit({ ID = "Editor", Font = ui:Font({ Family = "Monospace", PixelSize = 13 }), LineWrapMode = "NoWrap" }),
+    ui:Label({ Text = "One caption per line: edit words, or move line breaks to merge and split. Timeline edits sync back here.",
+      Weight = 0, ToolTip = "Timing follows the words. Captions you delete, move or trim on the timeline are updated here too. The caption under the playhead is highlighted." }),
+    ui:TextEdit({ ID = "Editor", Font = ui:Font({ Family = "Monospace", PixelSize = 13 }), LineWrapMode = "NoWrap",
+      StyleSheet = "QTextEdit { selection-background-color: #FFD400; selection-color: #111111; }" }),
     row(ui:Button({ ID = "Regroup", Text = "Re-split captions",
       ToolTip = "Throw away the lines above and split the subtitles into captions again, using the Layout settings on the Style tab (characters per line, lines, max words, seconds). Use it after changing those settings." }),
       ui:Button({ ID = "ResolveLines", Text = "Use Resolve's lines",
@@ -146,30 +131,72 @@ function M.run(resolve, fu)
       ui:Label({ ID = "EditorInfo", Text = "" })),
   })
 
+  -- Style tab: every row has the same columns with the same weights, so they
+  -- line up. Fixed pixel sizes are avoided; Resolve's layout doesn't reserve
+  -- room for them and neighbours end up drawn on top of each other.
+  local WL, WF = 2, 3
+  -- Resolve's layout splits a row's width by Weight and ignores minimum
+  -- sizes, drawing neighbours over anything that wants more. Combos ask for
+  -- the width of their longest item (every installed font), so they are told
+  -- to size to a few characters instead.
+  local function blank(w) return ui:Label({ Text = "", Weight = w }) end
+  local function SL(text, tip) return ui:Label({ Text = text, Weight = WL, ToolTip = tip }) end
+  local function dbl(id, min, max, step, decimals, tip)
+    return ui:DoubleSpinBox({ ID = id, Minimum = min, Maximum = max, SingleStep = step, Decimals = decimals or 3, Weight = WF, ToolTip = tip })
+  end
+  local function int(id, min, max, tip) return ui:SpinBox({ ID = id, Minimum = min, Maximum = max, Weight = WF, ToolTip = tip }) end
+  local function combo(id)
+    return ui:ComboBox({ ID = id, Weight = WF, SizeAdjustPolicy = "AdjustToMinimumContentsLengthWithIcon", MinimumContentsLength = 6 })
+  end
+  local function check(id, label, tip, w)
+    return ui:CheckBox({ ID = id, Text = label, ToolTip = tip, Weight = w or WL })
+  end
+  local function hex(id)
+    return ui:HGroup({ Weight = WF }, {
+      ui:Button({ ID = id .. "Swatch", Text = "", ToolTip = "Pick a colour", Weight = 0, MinimumSize = { 34, 22 }, MaximumSize = { 34, 22 } }),
+      ui:LineEdit({ ID = id, ToolTip = "Colour as hex, e.g. #FFD400", Weight = 1 }),
+    })
+  end
+  -- label, field, label, field, label, field, extra
+  local function srow(cells)
+    local weights = { WL, WF, WL, WF, WL, WF, WL }
+    local children = {}
+    for i = 1, 7 do children[i] = cells[i] or blank(weights[i]) end
+    return ui:HGroup({ Weight = 0 }, children)
+  end
+  local function heading(t) return ui:Label({ Text = "<b>" .. t .. "</b>", Weight = 0 }) end
+  local GAP_TIP = "Gaps between captions shorter than this (seconds) are closed so text doesn't blink off"
+  local HOLD_TIP = "Seconds a caption stays up after its last word"
+
   local stylePage = ui:VGroup({
-    srow(check("LivePreview", "Preview on the timeline at the playhead", 400,
-      "Puts one caption on a Caption Preview track at the playhead and keeps it updated as you change anything here. Removed when you close this window.")),
+    ui:HGroup({ Weight = 0 }, { check("LivePreview", "Preview on the timeline at the playhead",
+      "Puts one caption on a Caption Preview track at the playhead and keeps it updated as you change anything here. Removed when you close this window.", 1) }),
+    ui:VGap(6),
     heading("Text"),
-    srow(SL("Font"), combo("Font"), SL("Style", C3), combo("FontStyle", C4 + C3 + C4)),
-    srow(SL("Size"), dbl("Size", 0.01, 0.5, 0.005, 3, C2), SL("Tracking", C3), dbl("Tracking", 0.5, 3, 0.05, 2),
-      SL("Height", C3), dbl("PosY", 0, 1, 0.01, 2, C4, "Where the caption sits: 0 is the bottom of the frame, 1 the top")),
-    srow(SL("Colour"), hex("Color"), SL("Case", C3), combo("Case", C4), ui:HGap(10), check("StripPunct", "No punctuation", 150)),
-    srow(check("OutlineOn", "Outline"), hex("OutlineColor"), SL("Thickness", C3), dbl("OutlineThickness", 0, 0.5, 0.01)),
-    srow(check("ShadowOn", "Shadow"), hex("ShadowColor"), SL("Opacity", C3), dbl("ShadowOpacity", 0, 1, 0.05, 2),
-      SL("Softness", C3), dbl("ShadowSoftness", 0, 50, 1, 1)),
-    srow(check("BoxOn", "Box"), hex("BoxColor"), SL("Opacity", C3), dbl("BoxOpacity", 0, 1, 0.05, 2),
-      SL("Padding", C3), dbl("BoxPadding", 0, 2, 0.05, 2), ui:HGap(10), check("BoxPerLine", "Per line", 90, "One box behind each line instead of one around the whole caption")),
+    srow({ SL("Font"), combo("Font"), SL("Style"), combo("FontStyle") }),
+    srow({ SL("Size"), dbl("Size", 0.01, 0.5, 0.005, 3), SL("Tracking"), dbl("Tracking", 0.5, 3, 0.05, 2),
+      SL("Height", "Where the caption sits: 0 is the bottom of the frame, 1 the top"), dbl("PosY", 0, 1, 0.01, 2, "Where the caption sits: 0 is the bottom of the frame, 1 the top") }),
+    srow({ SL("Colour"), hex("Color"), SL("Case"), combo("Case"), nil, nil, nil }),
+    srow({ nil, check("StripPunct", "Remove punctuation", nil, WF) }),
+    ui:VGap(6),
+    heading("Effects"),
+    srow({ check("OutlineOn", "Outline"), hex("OutlineColor"), SL("Thickness"), dbl("OutlineThickness", 0, 0.5, 0.01) }),
+    srow({ check("ShadowOn", "Shadow"), hex("ShadowColor"), SL("Opacity"), dbl("ShadowOpacity", 0, 1, 0.05, 2),
+      SL("Softness"), dbl("ShadowSoftness", 0, 50, 1, 1) }),
+    srow({ check("BoxOn", "Box"), hex("BoxColor"), SL("Opacity"), dbl("BoxOpacity", 0, 1, 0.05, 2),
+      SL("Padding"), dbl("BoxPadding", 0, 2, 0.05, 2), check("BoxPerLine", "Per line", "One box behind each line instead of one around the whole caption") }),
+    ui:VGap(6),
     heading("Layout"),
-    srow(SL("Chars per line"), int("MaxChars", 8, 120, C2), SL("Lines", C3), int("MaxLines", 1, 3),
-      SL("Max words", C3), int("MaxWords", 0, 30, C4, "0 = no limit")),
-    srow(SL("Max seconds"), dbl("MaxSeconds", 0.5, 20, 0.5, 1, C2), SL("Min seconds", C3), dbl("MinSeconds", 0.1, 5, 0.1, 1),
-      SL("Hold after", C3, "Seconds a caption stays up after its last word"), dbl("Linger", 0, 3, 0.1, 1, C4, "Seconds a caption stays up after its last word")),
-    srow(SL("Bridge gaps", C1, "Gaps between captions shorter than this (seconds) are closed so text doesn't blink off"),
-      dbl("FillGap", 0, 3, 0.1, 1, C2, "Gaps between captions shorter than this (seconds) are closed so text doesn't blink off")),
+    srow({ SL("Chars per line"), int("MaxChars", 8, 120), SL("Lines"), int("MaxLines", 1, 3),
+      SL("Max words", "0 = no limit"), int("MaxWords", 0, 30, "0 = no limit") }),
+    srow({ SL("Max seconds"), dbl("MaxSeconds", 0.5, 20, 0.5, 1), SL("Min seconds"), dbl("MinSeconds", 0.1, 5, 0.1, 1),
+      SL("Hold after", HOLD_TIP), dbl("Linger", 0, 3, 0.1, 1, HOLD_TIP) }),
+    srow({ SL("Bridge gaps", GAP_TIP), dbl("FillGap", 0, 3, 0.1, 1, GAP_TIP) }),
+    ui:VGap(6),
     heading("Animation"),
-    srow(SL("Words"), combo("Mode"), SL("Highlight", C3), hex("HighlightColor")),
-    srow(SL("In"), combo("InStyle"), SL("Frames", C3), int("InFrames", 0, 60)),
-    srow(SL("Out"), combo("OutStyle"), SL("Frames", C3), int("OutFrames", 0, 60)),
+    srow({ SL("Words"), combo("Mode"), SL("Highlight"), hex("HighlightColor") }),
+    srow({ SL("In"), combo("InStyle"), SL("Frames"), int("InFrames", 0, 60) }),
+    srow({ SL("Out"), combo("OutStyle"), SL("Frames"), int("OutFrames", 0, 60) }),
     ui:Label({ ID = "CapturedInfo", Text = "", WordWrap = true, Weight = 0 }),
     ui:VGap(0, 1),
   })
@@ -188,7 +215,7 @@ function M.run(resolve, fu)
   local win = disp:AddWindow({
     ID = "DavinciCaptions",
     WindowTitle = "DaVinci Captions",
-    Geometry = { 160, 100, 880, 780 },
+    Geometry = { 160, 100, 920, 780 },
   }, ui:VGroup({
     row(L("Subtitles"), ui:ComboBox({ ID = "SubTrack" }), L("Timing", 50), ui:ComboBox({ ID = "Timing" }), ui:Button({ ID = "Load", Text = "Load subtitles" })),
     row(L("Preset"), ui:ComboBox({ ID = "Preset" }), ui:LineEdit({ ID = "PresetName", PlaceholderText = "Preset name" }),
@@ -365,7 +392,7 @@ function M.run(resolve, fu)
     saveSettings(settings)
   end
 
-  local playheadCaption
+  local playheadCaption, selectedLine
   local function editorInfo()
     if not state then
       itm.EditorInfo.Text = ""
@@ -375,8 +402,9 @@ function M.run(resolve, fu)
     for line in (itm.Editor.PlainText .. "\n"):gmatch("([^\n]*)\n") do
       if line:match("%S") then lines = lines + 1 end
     end
-    itm.EditorInfo.Text = string.format("%d captions, %d words, %s timing%s", lines, #state.words, state.accurate and "whisper" or "estimated",
-      playheadCaption and string.format("  |  playhead on caption %d", playheadCaption) or "")
+    itm.EditorInfo.Text = string.format("%d captions, %s timing%s", lines, state.accurate and "whisper" or "estimated",
+      playheadCaption and string.format(", at %d", playheadCaption) or "")
+    itm.EditorInfo.ToolTip = string.format("%d words. The highlighted line is the caption under the playhead.", #state.words)
   end
 
   local function regroup()
@@ -439,100 +467,110 @@ function M.run(resolve, fu)
     if f[3] == "hex" then COLOUR_IDS[#COLOUR_IDS + 1] = f[2] end
   end
 
-  local CHANNELS = {
-    { "H", "Hue", 359 }, { "S", "Saturation", 100 }, { "V", "Brightness", 100 },
-    { "R", "Red", 255 }, { "G", "Green", 255 }, { "B", "Blue", 255 },
-  }
-  local RECENT = 8
-  local function swatchButton(id)
-    return ui:Button({ ID = id, Text = "", MinimumSize = { 30, 24 }, MaximumSize = { 30, 24 }, Weight = 0 })
+  -- Colour picker: a saturation/brightness field with a hue bar under it
+  -- (drag in the field), hex and RGB boxes, basic colours and recent picks.
+  local RECENT, PALETTE_COLS = 12, 12
+  local function chip(id)
+    return ui:Button({ ID = id, Text = "", Weight = 0, MinimumSize = { 28, 22 }, MaximumSize = { 28, 22 } })
   end
   local paletteRows = {}
-  for r = 0, #colour.PALETTE / 8 - 1 do
-    local buttons = {}
-    for c = 1, 8 do buttons[c] = swatchButton("Basic" .. (r * 8 + c)) end
-    paletteRows[#paletteRows + 1] = ui:HGroup({ Weight = 0 }, buttons)
+  for r = 0, #colour.PALETTE / PALETTE_COLS - 1 do
+    local row = {}
+    for c = 1, PALETTE_COLS do row[c] = chip("Basic" .. (r * PALETTE_COLS + c)) end
+    row[#row + 1] = ui:HGap(0, 1)
+    paletteRows[#paletteRows + 1] = ui:HGroup({ Weight = 0 }, row)
   end
-  local recentButtons = {}
-  for i = 1, RECENT do recentButtons[i] = swatchButton("Recent" .. i) end
-  local channelRows = {}
-  for _, ch in ipairs(CHANNELS) do
-    channelRows[#channelRows + 1] = ui:HGroup({ Weight = 0 }, {
-      ui:Label({ Text = ch[2], Weight = 0, MinimumSize = { 76, 0 }, MaximumSize = { 76, 100 } }),
-      ui:Slider({ ID = ch[1], Minimum = 0, Maximum = ch[3], Orientation = "Horizontal", MinimumSize = { 200, 22 } }),
-      ui:SpinBox({ ID = ch[1] .. "Spin", Minimum = 0, Maximum = ch[3], Weight = 0, MinimumSize = { 64, 0 }, MaximumSize = { 64, 100 } }),
-    })
-  end
-  local pickerLeft = { ui:Label({ Text = "Basic colours", Weight = 0 }) }
-  for _, r in ipairs(paletteRows) do pickerLeft[#pickerLeft + 1] = r end
-  pickerLeft[#pickerLeft + 1] = ui:Label({ Text = "Recent", Weight = 0, MinimumSize = { 0, 26 } })
-  pickerLeft[#pickerLeft + 1] = ui:HGroup({ Weight = 0 }, recentButtons)
-  pickerLeft[#pickerLeft + 1] = ui:VGap(0, 1)
-  local pickerRight = {
-    ui:HGroup({ Weight = 0 }, {
-      ui:Label({ ID = "OldSwatch", Text = "", ToolTip = "Current colour", MinimumSize = { 80, 64 }, MaximumSize = { 80, 64 } }),
-      ui:Label({ ID = "NewSwatch", Text = "", ToolTip = "New colour", MinimumSize = { 0, 64 }, MaximumSize = { 16777215, 64 } }),
-    }),
-  }
-  for _, r in ipairs(channelRows) do pickerRight[#pickerRight + 1] = r end
-  pickerRight[#pickerRight + 1] = ui:HGroup({ Weight = 0 }, {
-    ui:Label({ Text = "Hex", Weight = 0, MinimumSize = { 76, 0 }, MaximumSize = { 76, 100 } }),
-    ui:LineEdit({ ID = "PickHex", Weight = 0, MinimumSize = { 100, 0 }, MaximumSize = { 100, 100 } }),
-    ui:HGap(0, 1),
-  })
-  pickerRight[#pickerRight + 1] = ui:VGap(0, 1)
+  local recentRow = {}
+  for i = 1, RECENT do recentRow[i] = chip("Recent" .. i) end
+  recentRow[#recentRow + 1] = ui:HGap(0, 1)
+  local function channel(id) return ui:SpinBox({ ID = id, Minimum = 0, Maximum = 255, Weight = 1 }) end
 
-  local colourWin = disp:AddWindow({ ID = "CaptionsColour", WindowTitle = "Select colour", Geometry = { 360, 260, 720, 360 } }, ui:VGroup({
-    ui:HGroup({
-      ui:VGroup({ Weight = 0 }, pickerLeft),
-      ui:HGap(16),
-      ui:VGroup(pickerRight),
+  local pickerLayout = {
+    ui:HGroup({ Weight = 1 }, {
+      ui:VGroup({ Weight = 1 }, {
+        ui:Label({ ID = "NewSwatch", Text = "", Weight = 3, ToolTip = "New colour" }),
+        ui:Label({ ID = "OldSwatch", Text = "", Weight = 1, ToolTip = "The colour before you opened this" }),
+      }),
+      ui:Label({ ID = "SVField", Text = "", Weight = 5, ToolTip = "Click or drag to pick saturation and brightness" }),
     }),
-    ui:HGroup({ Weight = 0 }, { ui:HGap(0, 1), ui:Button({ ID = "PickCancel", Text = "Cancel", MinimumSize = { 100, 0 } }),
-      ui:Button({ ID = "PickOK", Text = "OK", MinimumSize = { 100, 0 } }) }),
-  }))
+    ui:Slider({ ID = "Hue", Minimum = 0, Maximum = 359, Orientation = "Horizontal", Weight = 0, ToolTip = "Hue" }),
+    ui:HGroup({ Weight = 0 }, {
+      ui:Label({ Text = "Hex", Weight = 0 }), ui:LineEdit({ ID = "PickHex", Weight = 2 }), ui:HGap(16),
+      ui:Label({ Text = "R", Weight = 0 }), channel("R"),
+      ui:Label({ Text = "G", Weight = 0 }), channel("G"),
+      ui:Label({ Text = "B", Weight = 0 }), channel("B"),
+    }),
+    ui:Label({ Text = "Basic colours", Weight = 0 }),
+  }
+  for _, r in ipairs(paletteRows) do pickerLayout[#pickerLayout + 1] = r end
+  pickerLayout[#pickerLayout + 1] = ui:Label({ Text = "Recent", Weight = 0 })
+  pickerLayout[#pickerLayout + 1] = ui:HGroup({ Weight = 0 }, recentRow)
+  pickerLayout[#pickerLayout + 1] = ui:HGroup({ Weight = 0 }, { ui:HGap(0, 1),
+    ui:Button({ ID = "PickCancel", Text = "Cancel" }), ui:Button({ ID = "PickOK", Text = "OK" }) })
+
+  local colourWin = disp:AddWindow({ ID = "CaptionsColour", WindowTitle = "Select colour", Geometry = { 360, 200, 560, 600 },
+    Events = { MousePress = true, MouseMove = true, MouseRelease = true, Resize = true, Close = true } }, ui:VGroup(pickerLayout))
   local colourItems = colourWin:GetItems()
   local colourTarget
   local pick = { R = 255, G = 255, B = 255, H = 0, S = 0, V = 100 }
 
   for i, hx in ipairs(colour.PALETTE) do
-    colourItems["Basic" .. i].StyleSheet = "background-color: " .. hx .. "; border: 1px solid #555;"
+    colourItems["Basic" .. i].StyleSheet = "background-color: " .. hx .. "; border: 1px solid #555; border-radius: 2px;"
     colourItems["Basic" .. i].ToolTip = hx
   end
-
-  local function sliderCss(stops)
-    return "QSlider::groove:horizontal { height: 14px; border: 1px solid #555; border-radius: 3px; background: qlineargradient(x1:0, y1:0, x2:1, y2:0, "
-      .. stops .. "); } QSlider::handle:horizontal { background: #f2f2f2; border: 1px solid #222; width: 8px; margin: -3px 0; border-radius: 2px; }"
-  end
-  local function hsvHex(h, s, v) return colour.hex(colour.hsvToRgb(h, s, v)) end
+  colourItems.Hue.StyleSheet = "QSlider::groove:horizontal { height: 16px; border-radius: 8px; background: qlineargradient(x1:0, y1:0, x2:1, y2:0, "
+    .. "stop:0 #FF0000, stop:0.167 #FFFF00, stop:0.333 #00FF00, stop:0.5 #00FFFF, stop:0.667 #0000FF, stop:0.833 #FF00FF, stop:1 #FF0000); }"
+    .. " QSlider::handle:horizontal { background: transparent; border: 3px solid #f4f4f4; width: 14px; height: 14px; margin: -2px 0; border-radius: 10px; }"
 
   local function showRecent()
     local recent = settings.recentColours or {}
     for i = 1, RECENT do
       local hx = recent[i]
-      colourItems["Recent" .. i].StyleSheet = hx and ("background-color: " .. hx .. "; border: 1px solid #555;") or "border: 1px dashed #555;"
+      colourItems["Recent" .. i].StyleSheet = hx and ("background-color: " .. hx .. "; border: 1px solid #555; border-radius: 2px;")
+        or "border: 1px dashed #555; border-radius: 2px;"
       colourItems["Recent" .. i].ToolTip = hx or ""
     end
+  end
+
+  -- The field is an image regenerated for each change; Qt caches images by
+  -- path, so every render gets a new file name.
+  local fieldDir = util.join(util.dataDir(), "picker")
+  local fieldRenders, fieldKey = 0, nil
+  local fieldPrefix = "field" .. os.time() .. "-"
+  local function removeFields()
+    for i = math.max(1, fieldRenders - 3), fieldRenders do os.remove(util.join(fieldDir, fieldPrefix .. i .. ".bmp")) end
+  end
+  local function drawField()
+    local size = colourItems.SVField:Size() or {}
+    local w, h = math.max(40, size[1] or 0), math.max(40, size[2] or 0)
+    local key = table.concat({ pick.H, pick.S, pick.V, w, h }, ",")
+    if key == fieldKey then return end
+    fieldKey = key
+    util.mkdir(fieldDir)
+    fieldRenders = fieldRenders + 1
+    local file = util.join(fieldDir, fieldPrefix .. fieldRenders .. ".bmp")
+    util.write(file, colour.svField(pick.H, w, h, pick.S, pick.V))
+    colourItems.SVField.StyleSheet = "border-image: url('" .. file:gsub("\\", "/") .. "') 0 0 0 0 stretch stretch;"
+    if fieldRenders > 3 then os.remove(util.join(fieldDir, fieldPrefix .. (fieldRenders - 3) .. ".bmp")) end
   end
 
   -- Widget events arrive after the value is set, so each handler only acts
   -- on values that differ from `pick`; values set here come back as no-ops.
   local function refreshPicker()
-    for _, ch in ipairs(CHANNELS) do
-      local id = ch[1]
+    for _, id in ipairs({ "R", "G", "B" }) do
       if colourItems[id].Value ~= pick[id] then colourItems[id].Value = pick[id] end
-      if colourItems[id .. "Spin"].Value ~= pick[id] then colourItems[id .. "Spin"].Value = pick[id] end
     end
+    if colourItems.Hue.Value ~= pick.H then colourItems.Hue.Value = pick.H end
     local hx = colour.hex(pick.R, pick.G, pick.B)
-    if (colourItems.PickHex.Text or ""):upper():gsub("^#?", "#") ~= hx then colourItems.PickHex.Text = hx end
-    colourItems.NewSwatch.StyleSheet = "background-color: " .. hx .. "; border: 1px solid #888;"
-    local h, s, v, r, g, b = pick.H, pick.S, pick.V, pick.R, pick.G, pick.B
-    colourItems.H.StyleSheet = sliderCss("stop:0 #FF0000, stop:0.167 #FFFF00, stop:0.333 #00FF00, stop:0.5 #00FFFF, stop:0.667 #0000FF, stop:0.833 #FF00FF, stop:1 #FF0000")
-    colourItems.S.StyleSheet = sliderCss("stop:0 " .. hsvHex(h, 0, v) .. ", stop:1 " .. hsvHex(h, 100, v))
-    colourItems.V.StyleSheet = sliderCss("stop:0 #000000, stop:1 " .. hsvHex(h, s, 100))
-    colourItems.R.StyleSheet = sliderCss("stop:0 " .. colour.hex(0, g, b) .. ", stop:1 " .. colour.hex(255, g, b))
-    colourItems.G.StyleSheet = sliderCss("stop:0 " .. colour.hex(r, 0, b) .. ", stop:1 " .. colour.hex(r, 255, b))
-    colourItems.B.StyleSheet = sliderCss("stop:0 " .. colour.hex(r, g, 0) .. ", stop:1 " .. colour.hex(r, g, 255))
+    local typed = colour.parse(colourItems.PickHex.Text) and colour.hex(colour.parse(colourItems.PickHex.Text))
+    if typed ~= hx then colourItems.PickHex.Text = hx end
+    colourItems.NewSwatch.StyleSheet = "background-color: " .. hx .. "; border: 1px solid #555;"
+    drawField()
+  end
+
+  local function fromHsv()
+    pick.R, pick.G, pick.B = colour.hsvToRgb(pick.H, pick.S, pick.V)
+    refreshPicker()
   end
 
   local function pickRgb(r, g, b)
@@ -541,22 +579,62 @@ function M.run(resolve, fu)
     refreshPicker()
   end
 
-  local function channelChanged(id, value)
-    value = math.floor((value or 0) + 0.5)
-    if pick[id] == value then return end
-    pick[id] = value
-    if id == "R" or id == "G" or id == "B" then
-      pick.H, pick.S, pick.V = colour.rgbToHsv(pick.R, pick.G, pick.B, pick.H, pick.S)
-    else
-      pick.R, pick.G, pick.B = colour.hsvToRgb(pick.H, pick.S, pick.V)
+  -- Mouse positions come relative to the window. The field's Pos() is
+  -- relative to the window's content area, which is inset by the layout
+  -- margin; the full-width hue bar gives that margin.
+  local dragging = false
+  local function fieldPoint(ev)
+    local win2, hue = colourWin:Size(), colourItems.Hue:Size()
+    local margin = (win2[1] - hue[1]) / 2
+    local p, size = colourItems.SVField:Pos(), colourItems.SVField:Size()
+    return ev.Pos[1] - margin - p[1], ev.Pos[2] - margin - p[2], size[1], size[2]
+  end
+  local function pickAt(ev)
+    local x, y, w, h = fieldPoint(ev)
+    local s, v = colour.svAt(x, y, w, h)
+    if s ~= pick.S or v ~= pick.V then
+      pick.S, pick.V = s, v
+      fromHsv()
     end
-    refreshPicker()
   end
 
-  for _, ch in ipairs(CHANNELS) do
-    local id = ch[1]
-    colourWin.On[id].ValueChanged = function() channelChanged(id, colourItems[id].Value) end
-    colourWin.On[id .. "Spin"].ValueChanged = function() channelChanged(id, colourItems[id .. "Spin"].Value) end
+  function colourWin.On.CaptionsColour.MousePress(ev)
+    local x, y, w, h = fieldPoint(ev)
+    if x >= 0 and y >= 0 and x < w and y < h then
+      dragging = true
+      pickAt(ev)
+    end
+  end
+
+  function colourWin.On.CaptionsColour.MouseMove(ev)
+    if dragging then pickAt(ev) end
+  end
+
+  function colourWin.On.CaptionsColour.MouseRelease()
+    dragging = false
+  end
+
+  function colourWin.On.CaptionsColour.Resize()
+    drawField()
+  end
+
+  function colourWin.On.Hue.ValueChanged()
+    local h = math.floor(colourItems.Hue.Value + 0.5)
+    if h ~= pick.H then
+      pick.H = h
+      fromHsv()
+    end
+  end
+
+  for _, id in ipairs({ "R", "G", "B" }) do
+    colourWin.On[id].ValueChanged = function()
+      local v = math.floor(colourItems[id].Value + 0.5)
+      if v ~= pick[id] then
+        local rgb = { R = pick.R, G = pick.G, B = pick.B }
+        rgb[id] = v
+        pickRgb(rgb.R, rgb.G, rgb.B)
+      end
+    end
   end
 
   function colourWin.On.PickHex.TextChanged()
@@ -578,11 +656,12 @@ function M.run(resolve, fu)
     colourTarget = id
     local r, g, b = colour.parse(itm[id].Text)
     r, g, b = r or 255, g or 255, b or 255
-    colourItems.OldSwatch.StyleSheet = "background-color: " .. colour.hex(r, g, b) .. "; border: 1px solid #888;"
+    colourItems.OldSwatch.StyleSheet = "background-color: " .. colour.hex(r, g, b) .. "; border: 1px solid #555;"
     showRecent()
-    pickRgb(r, g, b)
     colourWin:Show()
     colourWin:Raise()
+    fieldKey = nil
+    pickRgb(r, g, b)
   end
 
   for _, id in ipairs(COLOUR_IDS) do
@@ -629,6 +708,7 @@ function M.run(resolve, fu)
     itm.Editor.PlainText = newText
     settingText = false
     previewCache = {}
+    selectedLine = nil
   end
 
   -- line number of the k-th caption (blank lines don't make captions)
@@ -652,25 +732,39 @@ function M.run(resolve, fu)
     end
   end
 
-  -- Select a whole line using Find, the only cursor control the TextEdit
-  -- exposes: back up to the first line, then step forward over earlier
-  -- copies of the target text.
+  -- Select a caption line and keep it mid-view, using Find, the only cursor
+  -- control the TextEdit exposes. Back up to the top, step forward to the
+  -- line half a screen below (the view scrolls it to the bottom), then step
+  -- back to the target, which is now in the middle. Each step counts the
+  -- copies of the searched text in between, since Find matches anywhere.
+  local EDITOR_LINE_PX = 17
   local function selectLine(lines, target)
+    local editor = itm.Editor
     local first
     for i, line in ipairs(lines) do if line:match("%S") then first = i break end end
-    if not first or not lines[target] then return end
-    local editor = itm.Editor
-    for _ = 1, 50 do
+    if not first or not lines[target] or not lines[target]:match("%S") then return end
+    for _ = 1, 200 do
       if not editor:Find(lines[first], { FindBackward = true }) then break end
     end
-    if target == first then
-      editor:Find(lines[first])
-      return
+    local size = editor:Size()
+    local half = math.max(1, math.floor(((size and size[2] or 400) / EDITOR_LINE_PX) / 2) - 1)
+    local below = target
+    for i = math.min(#lines, target + half), target, -1 do
+      if lines[i]:match("%S") then below = i break end
     end
-    editor:Find(lines[first])
-    local between = table.concat(lines, "\n", first + 1, target - 1)
-    for _ = 1, countPlain(between, lines[target]) + 1 do
-      if not editor:Find(lines[target]) then break end
+    if below > first then
+      local between = table.concat(lines, "\n", first + 1, below - 1)
+      for _ = 1, countPlain(between, lines[below]) + 1 do
+        if not editor:Find(lines[below]) then return end
+      end
+    else
+      editor:Find(lines[first])
+    end
+    if below > target then
+      local span = table.concat(lines, "\n", target, below - 1)
+      for _ = 1, countPlain(span, lines[target]) do
+        if not editor:Find(lines[target], { FindBackward = true }) then return end
+      end
     end
   end
 
@@ -715,7 +809,7 @@ function M.run(resolve, fu)
         comp:SetData(style.DATA_KEY, data)
         saveSession(tl)
         editorInfo()
-        playheadCaption = nil
+        playheadCaption, selectedLine = nil, nil
         status("Updated caption " .. c.line .. " in the list from the Inspector: " .. flat)
         return
       end
@@ -759,7 +853,7 @@ function M.run(resolve, fu)
     end
     saveSession(tl)
     editorInfo()
-    playheadCaption = nil
+    playheadCaption, selectedLine = nil, nil
     if #msgs > 0 then status(table.concat(msgs, " ")) end
     return true
   end
@@ -787,14 +881,17 @@ function M.run(resolve, fu)
     local k = sync.bisect(captions, frame, function(c) return c.s end)
     local c = captions[k]
     local line = c and frame >= c.s and frame < c.e and c.line or nil
-    if line == playheadCaption then return end
-    playheadCaption = line
-    editorInfo()
-    if line and not typing then
-      local lines = editorLines()
-      local i = lineOfCaption(lines, line)
-      if i then pcall(selectLine, lines, i) end
+    if line ~= playheadCaption then
+      playheadCaption = line
+      editorInfo()
     end
+    -- In a gap the last caption before the playhead stays highlighted.
+    local shown = c and c.line
+    if shown == selectedLine or typing then return end
+    selectedLine = shown
+    local lines = editorLines()
+    local i = shown and lineOfCaption(lines, shown)
+    if i then pcall(selectLine, lines, i) end
   end
 
   local function removePreview()
@@ -1082,6 +1179,7 @@ function M.run(resolve, fu)
   function win.On.DavinciCaptions.Close()
     pollTimer:Stop()
     colourWin:Hide()
+    removeFields()
     persist()
     removePreview()
     local _, tl = rapi.context(resolve)

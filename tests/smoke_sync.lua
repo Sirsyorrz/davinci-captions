@@ -35,16 +35,16 @@ local ok, err = pcall(function()
   itm.BoxColor.Text = "#000000"
   win.On.BoxColorSwatch.Clicked({})
   cw.On.Basic17.Clicked({})
-  print("basic 17 ->", ci.PickHex.Text, "H/S/V", ci.HSpin.Value, ci.SSpin.Value, ci.VSpin.Value)
-  ci.RSpin.Value = 10
-  cw.On.RSpin.ValueChanged({})
-  print("red spin 10 ->", ci.PickHex.Text, "R slider", ci.R.Value)
-  ci.H.Value = 200
-  cw.On.H.ValueChanged({})
+  print("basic 17 ->", ci.PickHex.Text, "hue", ci.Hue.Value, "RGB", ci.R.Value, ci.G.Value, ci.B.Value)
+  ci.R.Value = 10
+  cw.On.R.ValueChanged({})
+  print("red 10 ->", ci.PickHex.Text)
+  ci.Hue.Value = 200
+  cw.On.Hue.ValueChanged({})
   print("hue 200 ->", ci.PickHex.Text)
   ci.PickHex.Text = "#FFD400"
   cw.On.PickHex.TextChanged({})
-  print("hex #FFD400 -> HSV", ci.HSpin.Value, ci.SSpin.Value, ci.VSpin.Value, "RGB", ci.RSpin.Value, ci.GSpin.Value, ci.BSpin.Value)
+  print("hex #FFD400 -> hue", ci.Hue.Value, "RGB", ci.R.Value, ci.G.Value, ci.B.Value, "field", ci.SVField.StyleSheet:match("field[%d-]+%.bmp"))
   cw.On.PickOK.Clicked({})
   print("field now", itm.BoxColor.Text, "| swatch", itm.BoxColorSwatch.StyleSheet)
 
