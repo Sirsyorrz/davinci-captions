@@ -27,8 +27,12 @@ Restart Resolve if it was open. The script is under **Workspace > Scripts > DaVi
 
 1. Make subtitles: **Timeline > Create Subtitles from Audio**.
 2. Open DaVinci Captions, pick the subtitle track and the timing (Accurate needs chaptr), and click **Load subtitles**.
-3. Edit the captions in the **Captions** tab. One caption per line: move line breaks to merge or split captions, and fix words. Timing follows the words.
+3. Edit the captions in the **Captions** tab. One caption per line: move line breaks to merge or split captions, and fix words. Timing follows the words. **Re-split captions** throws your edits away and splits the subtitles again using the Layout settings on the Style tab, which is what you want after changing those.
+
+The loaded timing and your edited lines are saved per timeline, so closing the window or Resolve doesn't lose them, and loading the same subtitles again doesn't re-run whisper. If you change the subtitles in Resolve, the next load starts fresh.
 4. Pick a preset (or tweak it in the **Style** tab) and click **Generate captions**. They go on a new video track named Captions.
+
+How long each caption stays up is set on the Style tab: **Hold after** (seconds after the last word), **Min seconds**, and **Bridge gaps** (gaps shorter than this between captions are closed so text doesn't blink off). Set them to 0 for captions that follow the voice as tightly as possible.
 
 To change the look later, pick a preset and click **Apply preset to track**. Text you edited in the Inspector since is kept.
 

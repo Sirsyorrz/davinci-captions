@@ -168,7 +168,10 @@ end
 
 -- Give every word in `words` times from `timed` (whisper), keeping the text of
 -- `words`. Unmatched words are spread across the gap between matched ones.
-function M.retime(words, timed, fps)
+-- With `segments`, whisper times are kept inside the subtitle each word came
+-- from: whisper stretches the last word before a pause across the silence,
+-- and a word matched far from its subtitle is a mismatch, not a correction.
+function M.retime(words, timed, fps, segments)
   if #timed == 0 then return words end
   local slack = 20 * fps
   local j0 = 1
@@ -181,10 +184,21 @@ function M.retime(words, timed, fps)
   end
   local map = M.align(words, timed, window)
 
+  local slack = 0.25 * fps
   local out = {}
   for i, w in ipairs(words) do
     local t = map[i] and timed[map[i]]
-    out[i] = { text = w.text, seg = w.seg, s = t and t.s or nil, e = t and t.e or nil, matched = t ~= nil }
+    local s, e = t and t.s, t and t.e
+    local seg = segments and w.seg and segments[w.seg]
+    if s and seg then
+      local lo, hi = seg.s - slack, seg.e + slack
+      if e < lo or s > hi then
+        s, e = nil, nil
+      else
+        s, e = math.max(s, lo), math.min(e, hi)
+      end
+    end
+    out[i] = { text = w.text, seg = w.seg, s = s, e = e, matched = s ~= nil }
   end
   M.fillGaps(out, words)
   return out

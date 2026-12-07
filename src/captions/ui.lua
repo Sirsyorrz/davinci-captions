@@ -4,6 +4,7 @@ local presets = require("captions.presets")
 local pipeline = require("captions.pipeline")
 local whisper = require("captions.whisper")
 local rapi = require("captions.resolve")
+local session = require("captions.session")
 
 local M = {}
 
@@ -66,6 +67,7 @@ local FIELDS = {
   { "layout.maxSeconds", "MaxSeconds", "double" },
   { "layout.minSeconds", "MinSeconds", "double" },
   { "layout.lingerSeconds", "Linger", "double" },
+  { "layout.fillGapSeconds", "FillGap", "double" },
   { "animation.mode", "Mode", "choice", presets.MODES },
   { "animation.inStyle", "InStyle", "choice", presets.IN_STYLES },
   { "animation.inFrames", "InFrames", "int" },
@@ -107,9 +109,11 @@ function M.run(resolve, fu)
   local function row(...) return ui:HGroup({ Weight = 0 }, { ... }) end
 
   local captionsPage = ui:VGroup({
-    ui:Label({ Text = "One caption per line. Move line breaks to merge or split captions, fix words freely; timing follows the words.", WordWrap = true, Weight = 0 }),
+    ui:Label({ Text = "One caption per line. Move line breaks to merge or split captions, fix words freely; timing follows the words. Your edits are kept when you close this window.", WordWrap = true, Weight = 0 }),
     ui:TextEdit({ ID = "Editor", Font = ui:Font({ Family = "Monospace", PixelSize = 13 }), LineWrapMode = "NoWrap" }),
-    row(ui:Button({ ID = "Regroup", Text = "Regroup with layout rules" }), ui:Label({ ID = "EditorInfo", Text = "" })),
+    row(ui:Button({ ID = "Regroup", Text = "Re-split captions",
+      ToolTip = "Throw away the lines above and split the subtitles into captions again, using the Layout settings on the Style tab (characters per line, lines, max words, seconds). Use it after changing those settings." }),
+      ui:Label({ ID = "EditorInfo", Text = "" })),
   })
 
   local stylePage = ui:VGroup({
@@ -122,6 +126,7 @@ function M.run(resolve, fu)
     ui:Label({ Text = "<b>Layout</b>", Weight = 0 }),
     row(L("Chars per line"), int("MaxChars", 8, 120), L("Lines", 40), int("MaxLines", 1, 3), L("Max words", 70), int("MaxWords", 0, 30), ui:Label({ Text = "(0 = no limit)", Weight = 0 })),
     row(L("Max seconds"), dbl("MaxSeconds", 0.5, 20, 0.5, 1), L("Min seconds", 80), dbl("MinSeconds", 0.1, 5, 0.1, 1), L("Hold after", 70), dbl("Linger", 0, 3, 0.1, 1)),
+    row(L("Bridge gaps"), dbl("FillGap", 0, 3, 0.1, 1), ui:Label({ Text = "seconds: shorter gaps between captions are closed so text doesn't blink off", Weight = 1 })),
     ui:Label({ Text = "<b>Animation</b>", Weight = 0 }),
     row(L("Words"), ui:ComboBox({ ID = "Mode" }), L("Highlight", 60), hex("HighlightColor")),
     row(L("In"), ui:ComboBox({ ID = "InStyle" }), L("frames", 50), int("InFrames", 0, 60), L("Out", 40), ui:ComboBox({ ID = "OutStyle" }), L("frames", 50), int("OutFrames", 0, 60)),
@@ -350,14 +355,33 @@ function M.run(resolve, fu)
     persist()
     later("Reading subtitles...", function()
       state = pipeline.load(tl, sub)
+      state.track = sub
       if #state.words == 0 then
         state = nil
         return status("That subtitle track is empty.")
       end
+      local saved = session.load(tl, sub, state.segments)
       local function finish(msg)
-        regroup()
+        -- a re-run of whisper on a session the user already edited only
+        -- changes timing; the lines stay as they were
+        if saved and saved.editor then
+          itm.Editor.PlainText = saved.editor
+          editorInfo()
+        else
+          regroup()
+        end
+        session.save(tl, sub, state, itm.Editor.PlainText)
         itm.Tabs.CurrentIndex = 0
         status(msg)
+      end
+      -- same subtitles as last time: reuse the words and the edited lines
+      if saved and (saved.accurate or settings.timing ~= "accurate") then
+        state.words, state.accurate = saved.words, saved.accurate
+        itm.Editor.PlainText = saved.editor or pipeline.regroup(state, rapi.fps(tl), current)
+        editorInfo()
+        itm.Tabs.CurrentIndex = 0
+        return status("Subtitles unchanged since last time, so your captions and " ..
+          (saved.accurate and "whisper timing" or "timing") .. " were restored. Use Re-split captions to start over.")
       end
       if settings.timing == "accurate" then
         local tools = whisper.locate(toolsFromForm())
@@ -378,7 +402,9 @@ function M.run(resolve, fu)
   function win.On.Regroup.Clicked()
     if not state then return status("Load subtitles first.") end
     regroup()
-    status("Regrouped. Any edits to the caption text were replaced.")
+    local _, tl = rapi.context(resolve)
+    if tl then session.save(tl, state.track, state, itm.Editor.PlainText) end
+    status("Re-split the subtitles with the current Layout settings. Earlier edits to the lines were replaced.")
   end
 
   function win.On.Editor.TextChanged()
@@ -391,6 +417,7 @@ function M.run(resolve, fu)
     if not tl then return status("Open a timeline first.") end
     formToPreset(current)
     persist()
+    session.save(tl, state.track, state, itm.Editor.PlainText)
     later("Placing captions...", function()
       local track, failed, n = pipeline.generate(resolve, project, tl, state, itm.Editor.PlainText, current)
       if not track then return status("Error: " .. tostring(failed)) end
@@ -485,13 +512,33 @@ function M.run(resolve, fu)
 
   function win.On.DavinciCaptions.Close()
     persist()
+    local _, tl = rapi.context(resolve)
+    if tl and state then session.save(tl, state.track, state, itm.Editor.PlainText) end
     disp:ExitLoop()
+  end
+
+  -- pick up where the last session on this timeline left off
+  local function restore()
+    local _, tl = rapi.context(resolve)
+    if not tl or tl:GetTrackCount("subtitle") < 1 then return end
+    local sub = itm.SubTrack.CurrentIndex + 1
+    local fresh = pipeline.load(tl, sub)
+    local saved = #fresh.words > 0 and session.load(tl, sub, fresh.segments)
+    if not saved then return end
+    state = fresh
+    state.track = sub
+    state.words, state.accurate = saved.words, saved.accurate
+    itm.Editor.PlainText = saved.editor or pipeline.regroup(state, rapi.fps(tl), current)
+    editorInfo()
+    status("Restored your captions from last time on this timeline.")
   end
 
   refreshTracks()
   detectTools(settings.tools)
   selectPreset(settings.preset)
   itm.Pages.CurrentIndex = 0
+  local restored, err = pcall(restore)
+  if not restored then status("Could not restore the last session: " .. tostring(err)) end
 
   M.win, M.itm, M.disp = win, itm, disp
   if os.getenv("DAVINCI_CAPTIONS_SMOKE") then return win, itm, disp end

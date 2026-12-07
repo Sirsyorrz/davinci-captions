@@ -76,7 +76,7 @@ if csv and srt then
   local segments = parseSrt(srt)
 
   local est = timing.estimate(segments)
-  local retimed = timing.retime(est, timed, FPS)
+  local retimed = timing.retime(est, timed, FPS, segments)
   local matched, drift = 0, 0
   for _, w in ipairs(retimed) do
     if w.matched then matched = matched + 1 end
@@ -85,6 +85,13 @@ if csv and srt then
     drift = math.max(drift, math.abs(w.s - est[i].s))
   end
   check("retime matches nearly all", matched >= #est * 0.9, matched .. "/" .. #est)
+
+  local outside = 0
+  for _, w in ipairs(retimed) do
+    local seg = segments[w.seg]
+    if w.matched and (w.s < seg.s - 0.25 * FPS - 1e-6 or w.e > seg.e + 0.25 * FPS + 1e-6) then outside = outside + 1 end
+  end
+  check("whisper words stay inside their subtitle", outside == 0, outside)
   check("retime keeps resolve text", retimed[1].text == est[1].text)
   check("retime stays near segment", drift < 5 * FPS, drift / FPS)
   for i = 2, #retimed do
@@ -101,6 +108,15 @@ if csv and srt then
     check("caption ordered", c.e > c.s and (i == 1 or c.s >= placed[i - 1].e), i)
   end
   check("no weak caption endings", weakEnds == 0, weakEnds)
+  for i, c in ipairs(placed) do
+    local lastWord = c.words[#c.words]
+    local nextStart = placed[i + 1] and placed[i + 1].s or math.huge
+    local allowed = math.max(lastWord.e + 0.3 * FPS, c.s + 0.6 * FPS)
+    if c.e > allowed + 1 and not (nextStart - c.e < 1 and c.e - allowed <= 0.4 * FPS + 1) then
+      check("caption ends near its last word", false, string.format("%d: ends %.2fs after last word", i, (c.e - lastWord.e) / FPS))
+    end
+  end
+
 
   local editor = chunk.toEditorText(retimed, caps)
   local edited = editor:gsub("\n", " ", 1):gsub("terabyte", "petabyte")
@@ -136,6 +152,20 @@ do
   check("range line 2", ranges[8].first == 35 and ranges[8].last == 42, ranges[8].first .. "-" .. ranges[8].last)
   local r2 = style.wordRanges("caf\195\169 ol\195\169", 2)
   check("ranges count utf8 chars", r2[2].first == 6 and r2[2].last == 8, r2[2].first .. "-" .. r2[2].last)
+end
+
+do
+  local session = require("captions.session")
+  local util = require("captions.util")
+  local segs = { { text = "Hello there.", s = 0, e = 30 }, { text = "General Kenobi.", s = 40, e = 80 } }
+  local sig = session.signature(segs)
+  segs[2].text = "General Kenobi!"
+  check("signature changes with text", session.signature(segs) ~= sig)
+  segs[2].text = "General Kenobi."
+  check("signature stable", session.signature(segs) == sig)
+  local words = { { text = "Hello", s = 0.5, e = 10.25, seg = 1, matched = true }, { text = "there.", s = 10.25, e = 30, seg = 1 } }
+  local back = util.deserialize(util.serialize({ words = words, editor = "Hello there.\nGeneral", accurate = true }))
+  check("session round trip", back and back.words[1].e == 10.25 and back.words[2].text == "there." and back.editor:find("\n") and back.accurate == true)
 end
 
 print(string.format("%d/%d passed", count - failures, count))

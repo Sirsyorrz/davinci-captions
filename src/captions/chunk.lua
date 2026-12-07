@@ -8,10 +8,10 @@ M.defaults = {
   maxLines = 2,
   maxWords = 0,
   maxSeconds = 6,
-  minSeconds = 1,
+  minSeconds = 0.6,
   pauseSeconds = 0.5,
-  lingerSeconds = 0.6,
-  fillGapSeconds = 1.0,
+  lingerSeconds = 0.3,
+  fillGapSeconds = 0.4,
 }
 
 local function rulesWith(rules)

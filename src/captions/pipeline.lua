@@ -34,7 +34,7 @@ function M.accurate(resolve, project, timeline, state, tools, language, status)
   os.remove(media)
   if not csv then return false, err end
   local timed = timing.parseWhisperCsv(csv, rapi.fps(timeline), timeline:GetStartFrame())
-  state.words = timing.retime(state.words, timed, rapi.fps(timeline))
+  state.words = timing.retime(state.words, timed, rapi.fps(timeline), state.segments)
   state.accurate = true
   local matched = 0
   for _, w in ipairs(state.words) do if w.matched then matched = matched + 1 end end

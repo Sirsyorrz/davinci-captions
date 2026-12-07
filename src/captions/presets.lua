@@ -34,9 +34,9 @@ M.defaults = {
     maxLines = 2,
     maxWords = 0,
     maxSeconds = 6,
-    minSeconds = 1,
-    lingerSeconds = 0.6,
-    fillGapSeconds = 1.0,
+    minSeconds = 0.6,
+    lingerSeconds = 0.3,
+    fillGapSeconds = 0.4,
     pauseSeconds = 0.5,
   },
   animation = {

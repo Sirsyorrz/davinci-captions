@@ -115,10 +115,8 @@ function M.renderAudio(resolve, project, dir, onTick)
       AudioCodec = "lpcm",
       AudioBitDepth = 16,
     })
-    local job = project:AddRenderJob()
-    if not job or job == "" then return nil, "Resolve would not queue the audio render" end
-    local status = M.waitForRender(project, job, onTick)
-    project:DeleteRenderJob(job)
+    local status = M.render(resolve, project, onTick)
+    if not status then return nil, "Resolve would not queue the audio render" end
     if status.JobStatus ~= "Complete" or not util.exists(path) then
       return nil, "Audio render failed: " .. tostring(status.Error or status.JobStatus)
     end
@@ -132,29 +130,34 @@ function M.renderAudio(resolve, project, dir, onTick)
   return result, failure
 end
 
--- StartRendering can return before the job has started, so a plain
--- IsRenderingInProgress loop may exit at once with the job still "Ready".
--- Watch the job itself and kick it again if it never gets going.
-function M.waitForRender(project, job, onTick)
+-- The first render after Resolve starts (and sometimes after a format
+-- change) never leaves "Ready": StartRendering returns but nothing runs, and
+-- starting the same job again doesn't help. A fresh job does.
+function M.render(resolve, project, onTick)
   local DONE = { Complete = true, Failed = true, Cancelled = true }
-  project:StartRendering({ job }, false)
-  local idle, kicks = 0, 0
-  while true do
-    local status = project:GetRenderJobStatus(job) or {}
-    if DONE[status.JobStatus] then return status end
-    if onTick then onTick(status) end
-    if status.JobStatus == "Ready" and not project:IsRenderingInProgress() then
-      idle = idle + 1
-      if idle >= 8 then
-        if kicks >= 3 then return status end
-        kicks, idle = kicks + 1, 0
-        project:StartRendering({ job }, false)
+  resolve:OpenPage("deliver")
+  local status
+  for _ = 1, 4 do
+    local job = project:AddRenderJob()
+    if not job or job == "" then return nil end
+    project:StartRendering({ job }, false)
+    local idle = 0
+    while true do
+      status = project:GetRenderJobStatus(job) or {}
+      if DONE[status.JobStatus] then break end
+      if onTick then onTick(status) end
+      if status.JobStatus == "Ready" and not project:IsRenderingInProgress() then
+        idle = idle + 1
+        if idle >= 12 then break end
+      else
+        idle = 0
       end
-    else
-      idle = 0
+      bmd.wait(0.25)
     end
-    bmd.wait(0.25)
+    project:DeleteRenderJob(job)
+    if DONE[status.JobStatus] then return status end
   end
+  return status
 end
 
 -- Everything a caption clip needs: frame range, displayed text, word times.
