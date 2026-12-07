@@ -296,7 +296,7 @@ function M.run(resolve, fu)
     itm.WhisperPath.Text = tools.whisper or ""
     itm.FfmpegPath.Text = tools.ffmpeg or ""
     itm.ModelPath.Text = tools.model or ""
-    itm.ToolsInfo.Text = whisper.ready(tools) and "Ready: accurate timing is available."
+    itm.ToolsInfo.Text = whisper.ready(tools) and (tools.vad and "Ready: accurate timing is available." or "Ready, but chaptr's voice detection model (ggml-silero-v5.1.2.bin) is missing, so words after pauses can be timed early. Download it in chaptr.")
       or "Not found: install chaptr and download a speech model in it, or fill in the paths. Estimated timing still works."
     return tools
   end
@@ -379,7 +379,8 @@ function M.run(resolve, fu)
       end
       local range = pipeline.range(tl)
       if saved then
-        state.words, state.accurate, state.ranges = saved.words, saved.accurate, saved.ranges
+        state.words = saved.words or state.words
+        state.accurate, state.ranges = saved.accurate, saved.ranges
       end
       -- same subtitles as last time, and whisper (if wanted) already covers
       -- this In/Out: reuse the words and the edited lines
@@ -546,7 +547,8 @@ function M.run(resolve, fu)
     if not saved then return end
     state = fresh
     state.track = sub
-    state.words, state.accurate, state.ranges = saved.words, saved.accurate, saved.ranges
+    state.words = saved.words or state.words
+        state.accurate, state.ranges = saved.accurate, saved.ranges
     itm.Editor.PlainText = saved.editor or pipeline.regroup(state, rapi.fps(tl), current)
     editorInfo()
     status("Restored your captions from last time on this timeline.")

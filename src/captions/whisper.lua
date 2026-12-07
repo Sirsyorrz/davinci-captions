@@ -61,10 +61,27 @@ local function chaptrModelName()
   return prefs and prefs:match('"whisper_model"%s*:%s*"([^"]+)"')
 end
 
-local function findModel()
-  local name = chaptrModelName()
+local function modelDirs()
   local dirs = { util.join(dataRoot(), "models") }
   for _, d in ipairs(installDirs()) do dirs[#dirs + 1] = util.join(d, "models") end
+  return dirs
+end
+
+-- Silero voice detection, which chaptr downloads as a required model.
+-- Without it whisper glues pauses onto the next word, so a word said after
+-- two seconds of silence is timed as starting when the silence starts.
+local function findVad(model)
+  local dirs = modelDirs()
+  if model then table.insert(dirs, 1, (model:match("^(.*)[/\\][^/\\]+$"))) end
+  for _, dir in ipairs(dirs) do
+    local p = util.join(dir, "ggml-silero-v5.1.2.bin")
+    if util.exists(p) then return p end
+  end
+end
+
+local function findModel()
+  local name = chaptrModelName()
+  local dirs = modelDirs()
   local fallbacks = { "ggml-large-v3-turbo-q5_0.bin", "ggml-large-v3-turbo.bin", "ggml-medium.en.bin", "ggml-small.en.bin", "ggml-base.en.bin" }
   for _, dir in ipairs(dirs) do
     if name and util.exists(util.join(dir, name)) then return util.join(dir, name) end
@@ -82,11 +99,13 @@ function M.locate(overrides)
     if p and p ~= "" and util.exists(p) then return p end
     return finder()
   end
-  return {
+  local tools = {
     whisper = pick("whisper", function() return findTool("whisper-cli") end),
     ffmpeg = pick("ffmpeg", function() return findTool("ffmpeg") end),
     model = pick("model", findModel),
   }
+  tools.vad = findVad(tools.model)
+  return tools
 end
 
 function M.ready(tools)
@@ -107,6 +126,9 @@ function M.transcribe(tools, media, workDir, language)
   local args = { q(tools.whisper), "-m", q(tools.model), "-f", q(wav), "-ml 1 -sow -ocsv -np", "-of", q(base) }
   if language and language ~= "" and language ~= "auto" then
     args[#args + 1] = "-l " .. language
+  end
+  if tools.vad then
+    args[#args + 1] = "--vad -vm " .. q(tools.vad)
   end
   util.run(table.concat(args, " "))
   os.remove(wav)

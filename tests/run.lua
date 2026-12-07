@@ -211,5 +211,34 @@ do
   check("subtitle captions start with their subtitle", placed[1].s == 3157 and placed[2].s == 3343, placed[2].s)
 end
 
+do
+  -- whisper with voice detection, "Minecraft ones. I definitely could have."
+  local csv = 'start,end,text\n8480,8720," Minecraft"\n8720,9080," ones."\n11520,11620," I"\n11530,12080," definitely"\n12080,12530," could"\n12530,13170," have."\n'
+  local fps = 60
+  local timed = timing.parseWhisperCsv(csv, fps, 50 * fps)
+  local segs = { { text = "Minecraft ones. I definitely could have.", s = 58.47 * fps, e = 63.22 * fps } }
+  local words = timing.retime(timing.estimate(segs), timed, fps, segs)
+  check("word after pause starts after it", math.abs(words[3].s / fps - 61.52) < 0.05, words[3].s / fps)
+  local caps = chunk.segment(words, fps, chunk.defaults)
+  check("pause inside a subtitle splits the caption", #caps == 2 and caps[2].first == 3, #caps)
+
+  local session = require("captions.session")
+  local util = require("captions.util")
+  local old = { signature = "x", accurate = true, words = { {} }, editor = "kept" }
+  local dir = os.tmpname()
+  os.remove(dir)
+  local fakeTl = { GetUniqueId = function() return "test-old-session" end }
+  local realDataDir = util.dataDir
+  util.dataDir = function() return dir end
+  util.mkdir(util.join(dir, "sessions"))
+  local segs2 = { { text = "a", s = 0, e = 1 } }
+  old.signature = session.signature(segs2)
+  util.write(util.join(dir, "sessions", "test-old-session-1.lua"), util.serialize(old))
+  local back = session.load(fakeTl, 1, segs2)
+  check("old session drops whisper timing, keeps lines", back and back.words == nil and not back.accurate and back.editor == "kept")
+  util.dataDir = realDataDir
+  os.execute("rm -rf '" .. dir .. "'")
+end
+
 print(string.format("%d/%d passed", count - failures, count))
 os.exit(failures == 0 and 0 or 1)
