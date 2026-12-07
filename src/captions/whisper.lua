@@ -33,13 +33,16 @@ local function dataRoot()
   return util.join(util.env("XDG_DATA_HOME") or util.join(util.home(), ".local", "share"), "chaptr")
 end
 
+-- Scanned by hand: a `where` or `command -v` would flash a console
+-- window on Windows.
 local function onPath(name)
-  local cmd = util.windows and ("where " .. name .. " 2>nul") or ("command -v " .. name .. " 2>/dev/null")
-  local h = io.popen(cmd)
-  if not h then return nil end
-  local line = h:read("*l")
-  h:close()
-  if line and line ~= "" then return (line:gsub("\r$", "")) end
+  local path = util.env("PATH")
+  if not path then return nil end
+  for dir in path:gmatch(util.windows and "[^;]+" or "[^:]+") do
+    dir = dir:gsub('^"(.*)"$', "%1")
+    local candidate = util.join(dir, name)
+    if util.exists(candidate) then return candidate end
+  end
 end
 
 local function findTool(stem)

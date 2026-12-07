@@ -134,18 +134,7 @@ local function presetPath(name)
 end
 
 local function listUserFiles()
-  local dir = M.dir()
-  local cmd = util.windows and ('dir /b "' .. dir .. '\\*.lua" 2>nul') or ("ls -1 '" .. dir .. "' 2>/dev/null")
-  local files = {}
-  local h = io.popen(cmd)
-  if h then
-    for line in h:lines() do
-      line = line:gsub("\r$", "")
-      if line:match("%.lua$") then files[#files + 1] = util.join(dir, line) end
-    end
-    h:close()
-  end
-  return files
+  return util.listFiles(M.dir(), ".lua")
 end
 
 -- Built-ins first, then the user's own, which may replace a built-in by name.

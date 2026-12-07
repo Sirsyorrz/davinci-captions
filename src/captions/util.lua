@@ -38,12 +38,44 @@ function M.quote(path)
   return '"' .. path .. '"'
 end
 
+-- Inside Resolve, folders are made and listed with Fusion's own bmd
+-- functions: on Windows every os.execute or io.popen opens a console window,
+-- and these run on nearly every edit. The shell is only a fallback for plain
+-- Lua (the unit tests).
+local fusion = type(bmd) == "table" and bmd.createdir and bmd.direxists and bmd.readdir and bmd
+
 function M.mkdir(path)
+  if fusion then
+    if not fusion.direxists(path) then fusion.createdir(path) end
+    return
+  end
   if M.windows then
     os.execute('if not exist "' .. path .. '" mkdir "' .. path .. '"')
   else
     os.execute("mkdir -p '" .. path:gsub("'", "'\\''") .. "'")
   end
+end
+
+-- Full paths of the files in `dir` whose names end in `ext`.
+function M.listFiles(dir, ext)
+  local files = {}
+  local function add(name)
+    name = name:gsub("\r$", "")
+    if name:sub(-#ext) == ext then files[#files + 1] = M.join(dir, name) end
+  end
+  if fusion then
+    for _, entry in ipairs(fusion.readdir(M.join(dir, "*" .. ext)) or {}) do
+      if type(entry) == "table" and entry.Name and not entry.IsDir then add(entry.Name) end
+    end
+    return files
+  end
+  local cmd = M.windows and ('dir /b "' .. dir .. '\\*' .. ext .. '" 2>nul') or ("ls -1 '" .. dir .. "' 2>/dev/null")
+  local h = io.popen(cmd)
+  if h then
+    for line in h:lines() do add(line) end
+    h:close()
+  end
+  return files
 end
 
 -- cmd.exe strips the outer pair of quotes from the line it is given, so a
