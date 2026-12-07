@@ -36,7 +36,11 @@ The loaded timing and your edited lines are saved per timeline, so closing the w
 
 How long each caption stays up is set on the Style tab: **Hold after** (seconds after the last word), **Min seconds**, and **Bridge gaps** (gaps shorter than this between captions are closed so text doesn't blink off). Set them to 0 for captions that follow the voice as tightly as possible.
 
-To change the look later, pick a preset and click **Apply preset to track**. Text you edited in the Inspector since is kept.
+**Apply to track** brings an existing caption track in line with the Captions list and the current preset. Lines you split, merged or reworded are rebuilt; captions you didn't change are only restyled, so text edited in the Inspector stays. With In/Out set it only touches that range.
+
+**Live preview** (Style tab) puts one caption on a Caption Preview track at the playhead and updates it as you change settings or switch presets, so you see the real result in the viewer. It is removed when you close the window.
+
+Changing Chars per line, Lines, Max words or Max seconds re-splits the Captions list straight away, unless you've edited the list by hand; then it's left alone until you click Re-split captions.
 
 ## Presets
 

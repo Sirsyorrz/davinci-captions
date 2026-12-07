@@ -89,14 +89,11 @@ function M.regroup(state, fps, preset)
   return chunk.toEditorText(state.words, caps)
 end
 
-function M.generate(resolve, project, timeline, state, editorText, preset, onProgress)
-  local a = M.assets()
-  local template, err = rapi.ensureTemplate(project, a.drb)
-  if not template then return nil, err end
-  local fps = rapi.fps(timeline)
+-- The captions the editor text describes, limited to In/Out when set.
+function M.captions(timeline, state, editorText, preset)
   local words, caps = chunk.fromEditorText(editorText, state.words)
   if #caps == 0 then return nil, "There are no captions to place" end
-  local captions = rapi.buildCaptions(words, caps, fps, preset)
+  local captions = rapi.buildCaptions(words, caps, rapi.fps(timeline), preset)
   local range = rapi.markRange(timeline)
   if range then
     local inside = {}
@@ -106,10 +103,31 @@ function M.generate(resolve, project, timeline, state, editorText, preset, onPro
     captions = inside
     if #captions == 0 then return nil, "There are no captions between In and Out" end
   end
+  return captions, range
+end
+
+function M.generate(resolve, project, timeline, state, editorText, preset, onProgress)
+  local a = M.assets()
+  local template, err = rapi.ensureTemplate(project, a.drb)
+  if not template then return nil, err end
+  local captions
+  captions, err = M.captions(timeline, state, editorText, preset)
+  if not captions then return nil, err end
   resolve:OpenPage("edit")
   local track, failed = rapi.place(project, timeline, template, captions, preset, a.base, onProgress)
   if not track then return nil, failed end
   return track, failed, #captions
+end
+
+-- Bring an existing caption track in line with the editor text and preset.
+function M.update(resolve, project, timeline, track, state, editorText, preset, onProgress)
+  local a = M.assets()
+  local template, err = rapi.ensureTemplate(project, a.drb)
+  if not template then return nil, err end
+  local captions, range = M.captions(timeline, state, editorText, preset)
+  if not captions then return nil, range end
+  resolve:OpenPage("edit")
+  return rapi.update(project, timeline, track, template, captions, preset, a.base, range, onProgress)
 end
 
 return M

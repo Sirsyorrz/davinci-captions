@@ -6,6 +6,7 @@ local whisper = require("captions.whisper")
 local rapi = require("captions.resolve")
 local session = require("captions.session")
 local chunk = require("captions.chunk")
+local preview = require("captions.preview")
 
 local M = {}
 
@@ -77,6 +78,8 @@ local FIELDS = {
   { "animation.highlightColor", "HighlightColor", "hex" },
 }
 
+local SPLIT_FIELDS = { MaxChars = true, MaxLines = true, MaxWords = true, MaxSeconds = true }
+
 local function indexOf(list, value)
   for i, v in ipairs(list) do if v == value then return i end end
   return 1
@@ -120,6 +123,8 @@ function M.run(resolve, fu)
   })
 
   local stylePage = ui:VGroup({
+    row(ui:CheckBox({ ID = "LivePreview", Text = "Live preview at the playhead" }),
+      ui:Label({ Text = "Puts one caption on a Caption Preview track and updates it as you change anything here or pick a preset. Removed when you close this window.", WordWrap = true, Weight = 1 })),
     row(L("Font"), ui:ComboBox({ ID = "Font" }), L("Style", 40), ui:ComboBox({ ID = "FontStyle" })),
     row(L("Size"), dbl("Size", 0.01, 0.5, 0.005), L("Tracking", 60), dbl("Tracking", 0.5, 3, 0.05, 2), L("Height", 50), dbl("PosY", 0, 1, 0.01, 2)),
     row(L("Text colour"), hex("Color"), L("Case", 40), ui:ComboBox({ ID = "Case" }), ui:CheckBox({ ID = "StripPunct", Text = "Strip punctuation" })),
@@ -159,10 +164,13 @@ function M.run(resolve, fu)
     ui:TabBar({ ID = "Tabs", Weight = 0 }),
     ui:Stack({ ID = "Pages" }, { captionsPage, stylePage, setupPage }),
     row(ui:Button({ ID = "Generate", Text = "Generate captions", MinimumSize = { 160, 28 } }), ui:HGap(20),
-      L("Restyle", 50), ui:ComboBox({ ID = "RestyleTrack" }), ui:Button({ ID = "Restyle", Text = "Apply preset to track" })),
+      L("Update", 50), ui:ComboBox({ ID = "RestyleTrack" }), ui:Button({ ID = "Restyle", Text = "Apply to track",
+        ToolTip = "Make the captions on this track match the Captions list and the current preset. Lines you split, merged or reworded are rebuilt; unchanged captions are only restyled, keeping text you edited in the Inspector. Limited to In/Out when set." })),
     ui:Label({ ID = "Status", Text = "", WordWrap = true, Weight = 0 }),
   }))
   local timer = ui:Timer({ ID = "Work", Interval = 50, SingleShot = true })
+  local previewTimer = ui:Timer({ ID = "Preview", Interval = 150, SingleShot = true })
+  local updatePreview
 
   local itm = win:GetItems()
   for _, name in ipairs({ "Captions", "Style", "Setup" }) do itm.Tabs:AddTab(name) end
@@ -188,7 +196,11 @@ function M.run(resolve, fu)
   end
   -- timers report through the dispatcher, not the window
   function disp.On.Timeout(ev)
-    if not ev or not ev.who or ev.who == "Work" then runPending() end
+    if ev and ev.who == "Preview" then
+      if updatePreview then updatePreview() end
+    elseif not ev or not ev.who or ev.who == "Work" then
+      runPending()
+    end
   end
   M.runPending = runPending
 
@@ -219,9 +231,13 @@ function M.run(resolve, fu)
     for _, t in ipairs(rapi.subtitleTracks(tl)) do itm.SubTrack:AddItem(t.index .. ": " .. t.name) end
     local tracks = rapi.captionTracks(tl)
     local pick = 0
-    for i, t in ipairs(tracks) do
-      itm.RestyleTrack:AddItem("V" .. t.index .. ": " .. t.name)
-      if t.name == rapi.TRACK_NAME then pick = i - 1 end
+    local n = 0
+    for _, t in ipairs(tracks) do
+      if t.name ~= preview.TRACK_NAME then
+        itm.RestyleTrack:AddItem("V" .. t.index .. ": " .. t.name)
+        if t.name == rapi.TRACK_NAME then pick = n end
+        n = n + 1
+      end
     end
     itm.RestyleTrack.CurrentIndex = pick
   end
@@ -326,7 +342,90 @@ function M.run(resolve, fu)
     local tl = timeline()
     formToPreset(current)
     itm.Editor.PlainText = pipeline.regroup(state, rapi.fps(tl), current)
+    -- remembered so a later layout change can tell whether the list was
+    -- hand-edited since
+    state.split = itm.Editor.PlainText
     editorInfo()
+  end
+
+  -- Captions under the playhead come from the list, rebuilt only when the
+  -- list or layout changed.
+  local previewCache = {}
+  local function previewCaptions(tl)
+    if not state then return nil end
+    local key = itm.Editor.PlainText .. "\0" .. util.serialize(current.layout) .. "\0" .. util.serialize(current.look)
+    if previewCache.key ~= key then
+      local words, caps = chunk.fromEditorText(itm.Editor.PlainText, state.words)
+      previewCache = { key = key, captions = #caps > 0 and rapi.buildCaptions(words, caps, rapi.fps(tl), current) or {} }
+    end
+    return previewCache.captions
+  end
+
+  function updatePreview()
+    if not itm.LivePreview.Checked then return end
+    local project, tl = rapi.context(resolve)
+    if not tl then return end
+    formToPreset(current)
+    local ok, err = pcall(function()
+      local template = assert(rapi.ensureTemplate(project, pipeline.assets().drb))
+      local frame = preview.playhead(tl)
+      local caption = preview.captionAt(previewCaptions(tl), frame, rapi.fps(tl), current)
+      local restoreMarks = rapi.saveMarks(tl)
+      local shown, why = preview.show(project, tl, template, caption, current, pipeline.assets().base)
+      restoreMarks()
+      if not shown then error(why or "could not style the preview") end
+    end)
+    if not ok then status("Preview failed: " .. tostring(err)) end
+  end
+
+  local function schedulePreview()
+    if itm.LivePreview.Checked then previewTimer:Start() end
+  end
+
+  local function removePreview()
+    local _, tl = rapi.context(resolve)
+    if tl then pcall(preview.remove, tl) end
+  end
+
+  local function layoutChanged(id)
+    if not SPLIT_FIELDS[id] or not state then return end
+    if itm.Editor.PlainText == state.split then
+      regroup()
+      local _, tl = rapi.context(resolve)
+      if tl then session.save(tl, state.track, state, itm.Editor.PlainText) end
+      status("Captions re-split with the new layout.")
+    else
+      status("Layout changed. You've edited the captions list, so it was left alone: click Re-split captions on the Captions tab to apply the layout (this replaces your edits).")
+    end
+  end
+
+  for _, f in ipairs(FIELDS) do
+    local id = f[2]
+    local event = (f[3] == "double" or f[3] == "int") and "ValueChanged"
+      or f[3] == "hex" and "TextChanged"
+      or f[3] == "check" and "Clicked"
+      or "CurrentIndexChanged"
+    win.On[id][event] = function()
+      if loading then return end
+      formToPreset(current)
+      layoutChanged(id)
+      schedulePreview()
+    end
+  end
+
+  function win.On.FontStyle.CurrentIndexChanged()
+    if loading then return end
+    schedulePreview()
+  end
+
+  function win.On.LivePreview.Clicked()
+    if itm.LivePreview.Checked then
+      updatePreview()
+      status("Live preview is on. Move the playhead and change any setting to update it.")
+    else
+      removePreview()
+      status("")
+    end
   end
 
   function win.On.Tabs.CurrentChanged(ev)
@@ -336,6 +435,7 @@ function M.run(resolve, fu)
   function win.On.Font.CurrentIndexChanged()
     if loading then return end
     fillStyles(itm.Font.CurrentText, itm.FontStyle.CurrentText)
+    schedulePreview()
   end
 
   function win.On.Preset.CurrentIndexChanged()
@@ -345,6 +445,7 @@ function M.run(resolve, fu)
       current = util.copy(p)
       presetToForm(current)
       persist()
+      schedulePreview()
     end
   end
 
@@ -369,6 +470,7 @@ function M.run(resolve, fu)
         -- changes timing; the lines stay as they were
         if saved and saved.editor then
           itm.Editor.PlainText = saved.editor
+          state.split = saved.split
           editorInfo()
         else
           regroup()
@@ -385,7 +487,12 @@ function M.run(resolve, fu)
       -- same subtitles as last time, and whisper (if wanted) already covers
       -- this In/Out: reuse the words and the edited lines
       if saved and (settings.timing ~= "accurate" or pipeline.covered(state, range)) then
-        itm.Editor.PlainText = saved.editor or pipeline.regroup(state, rapi.fps(tl), current)
+        if saved.editor then
+          itm.Editor.PlainText = saved.editor
+          state.split = saved.split
+        else
+          regroup()
+        end
         editorInfo()
         itm.Tabs.CurrentIndex = 0
         return status("Subtitles unchanged since last time, so your captions and " ..
@@ -421,6 +528,7 @@ function M.run(resolve, fu)
   function win.On.ResolveLines.Clicked()
     if not state then return status("Load subtitles first.") end
     itm.Editor.PlainText = chunk.toEditorText(state.words, chunk.bySubtitle(state.words))
+    state.split = nil
     editorInfo()
     local _, tl = rapi.context(resolve)
     if tl then session.save(tl, state.track, state, itm.Editor.PlainText) end
@@ -429,6 +537,7 @@ function M.run(resolve, fu)
 
   function win.On.Editor.TextChanged()
     editorInfo()
+    schedulePreview()
   end
 
   function win.On.Generate.Clicked()
@@ -439,10 +548,12 @@ function M.run(resolve, fu)
     persist()
     session.save(tl, state.track, state, itm.Editor.PlainText)
     later("Placing captions...", function()
+      removePreview()
       local track, failed, n = pipeline.generate(resolve, project, tl, state, itm.Editor.PlainText, current)
       if not track then return status("Error: " .. tostring(failed)) end
       refreshTracks()
       status(string.format("Placed %d captions on V%d.%s", n, track, failed > 0 and string.format(" %d could not be styled.", failed) or ""))
+      schedulePreview()
     end)
   end
 
@@ -450,12 +561,27 @@ function M.run(resolve, fu)
     local _, tl = rapi.context(resolve)
     if not tl then return status("Open a timeline first.") end
     local track = tonumber((itm.RestyleTrack.CurrentText or ""):match("^V(%d+)"))
-    if not track then return status("Pick a track to restyle.") end
+    if not track then return status("Pick a track to update.") end
     formToPreset(current)
-    later("Restyling...", function()
-      local done = rapi.restyle(tl, track, current, pipeline.assets().base)
-      status(done > 0 and string.format("Restyled %d captions on V%d.", done, track)
-        or "No captions made by this tool on that track.")
+    persist()
+    if not state then
+      return later("Restyling...", function()
+        local done = rapi.restyle(tl, track, current, pipeline.assets().base)
+        status(done > 0 and string.format("Restyled %d captions on V%d. Load subtitles first to also apply changes from the Captions list.", done, track)
+          or "No captions made by this tool on that track.")
+      end)
+    end
+    session.save(tl, state.track, state, itm.Editor.PlainText)
+    later("Updating captions on V" .. track .. "...", function()
+      local project = resolve:GetProjectManager():GetCurrentProject()
+      local r, err = pipeline.update(resolve, project, tl, track, state, itm.Editor.PlainText, current)
+      if not r then return status("Error: " .. tostring(err)) end
+      local parts = { string.format("Updated V%d: %d restyled", track, r.restyled) }
+      if r.removed > 0 or r.added > 0 then
+        parts[#parts + 1] = string.format("%d changed captions replaced by %d new ones", r.removed, r.added)
+      end
+      if r.failed > 0 then parts[#parts + 1] = string.format("%d could not be styled", r.failed) end
+      status(table.concat(parts, ", ") .. ".")
     end)
   end
 
@@ -532,6 +658,7 @@ function M.run(resolve, fu)
 
   function win.On.DavinciCaptions.Close()
     persist()
+    removePreview()
     local _, tl = rapi.context(resolve)
     if tl and state then session.save(tl, state.track, state, itm.Editor.PlainText) end
     disp:ExitLoop()
@@ -548,7 +675,8 @@ function M.run(resolve, fu)
     state = fresh
     state.track = sub
     state.words = saved.words or state.words
-        state.accurate, state.ranges = saved.accurate, saved.ranges
+    state.accurate, state.ranges = saved.accurate, saved.ranges
+    state.split = saved.split
     itm.Editor.PlainText = saved.editor or pipeline.regroup(state, rapi.fps(tl), current)
     editorInfo()
     status("Restored your captions from last time on this timeline.")
@@ -561,7 +689,7 @@ function M.run(resolve, fu)
   local restored, err = pcall(restore)
   if not restored then status("Could not restore the last session: " .. tostring(err)) end
 
-  M.win, M.itm, M.disp = win, itm, disp
+  M.win, M.itm, M.disp, M.updatePreview = win, itm, disp, updatePreview
   if os.getenv("DAVINCI_CAPTIONS_SMOKE") then return win, itm, disp end
   win:Show()
   disp:RunLoop()

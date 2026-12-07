@@ -250,13 +250,16 @@ function M.sourceLength(length, limit, ratio)
   return src
 end
 
-function M.place(project, timeline, template, captions, preset, baseCompPath, onProgress)
-  local track = M.newCaptionTrack(timeline)
+-- `track`: an existing track to place onto, or nil for a new one.
+-- `nextStarts`: frames each caption must end by (defaults to the next one).
+function M.place(project, timeline, template, captions, preset, baseCompPath, onProgress, track, nextStarts)
+  if #captions == 0 then return track, 0 end
+  track = track or M.newCaptionTrack(timeline)
   local pool = project:GetMediaPool()
   local ratio = (tonumber(template:GetClipProperty("FPS")) or M.fps(timeline)) / M.fps(timeline)
   local infos = {}
   for i, c in ipairs(captions) do
-    local nextStart = captions[i + 1] and captions[i + 1].s or math.huge
+    local nextStart = nextStarts and nextStarts[i] or (captions[i + 1] and captions[i + 1].s or math.huge)
     infos[#infos + 1] = {
       mediaPoolItem = template,
       startFrame = 0,
@@ -266,8 +269,11 @@ function M.place(project, timeline, template, captions, preset, baseCompPath, on
     }
   end
   local restoreMarks = M.saveMarks(timeline)
+  -- AppendToTimeline also moves the playhead to the end of what it placed
+  local playhead = timeline:GetCurrentTimecode()
   local items = pool:AppendToTimeline(infos) or {}
   restoreMarks()
+  if playhead then timeline:SetCurrentTimecode(playhead) end
   if #items == 0 then return nil, "Resolve did not place any captions. Is the timeline locked?" end
 
   local byStart = {}
@@ -297,45 +303,95 @@ function M.captionTracks(timeline)
   return out
 end
 
--- Re-apply a preset to a track of captions made earlier. Text edited in the
+-- Re-apply a preset to one caption made earlier. Text edited in the
 -- Inspector since then is kept, and its words are matched back to the
 -- recorded timing.
-function M.restyle(timeline, track, preset, baseCompPath, onProgress)
+function M.restyleItem(item, preset, baseCompPath)
   local timing = require("captions.timing")
+  local comp = item:GetFusionCompByIndex(1)
+  local data = comp and comp:GetData(style.DATA_KEY)
+  if type(data) ~= "table" or type(data.words) ~= "table" then return false end
+  local tool = style.textTool(comp)
+  local current = tool and style.getText(comp, tool) or data.text
+  local flat = text.trim(current:gsub("%s+", " "))
+  local words = {}
+  for k = 1, #data.words do
+    local w = data.words[k]
+    if w then words[#words + 1] = { text = w.text, s = w.s, e = w.e } end
+  end
+  local start, dur = item:GetStart(), item:GetDuration()
+  local edited, fallback = {}, {}
+  for _, w in ipairs(text.words(flat)) do
+    edited[#edited + 1] = { text = w }
+    fallback[#fallback + 1] = { s = start, e = start + dur }
+  end
+  local map = timing.align(edited, words)
+  for k, w in ipairs(edited) do
+    local src = map[k] and words[map[k]]
+    if src then w.s, w.e = start + src.s, start + src.e end
+  end
+  timing.fillGaps(edited, fallback)
+  local c = { text = data.text or flat, s = start, e = start + dur, words = edited }
+  local display = style.displayText(flat, preset.look)
+  c.display = chunk.lineBreak(display, preset.layout.maxCharsPerLine, preset.layout.maxLines)
+  return M.styleItem(item, c, preset, baseCompPath)
+end
+
+function M.restyle(timeline, track, preset, baseCompPath, onProgress)
   local items = timeline:GetItemListInTrack("video", track) or {}
   local done = 0
   for i, item in ipairs(items) do
-    local comp = item:GetFusionCompByIndex(1)
-    local data = comp and comp:GetData(style.DATA_KEY)
-    if type(data) == "table" and type(data.words) == "table" then
-      local tool = style.textTool(comp)
-      local current = tool and style.getText(comp, tool) or data.text
-      local flat = text.trim(current:gsub("%s+", " "))
-      local words = {}
-      for k = 1, #data.words do
-        local w = data.words[k]
-        if w then words[#words + 1] = { text = w.text, s = w.s, e = w.e } end
-      end
-      local start, dur = item:GetStart(), item:GetDuration()
-      local edited, fallback = {}, {}
-      for _, w in ipairs(text.words(flat)) do
-        edited[#edited + 1] = { text = w }
-        fallback[#fallback + 1] = { s = start, e = start + dur }
-      end
-      local map = timing.align(edited, words)
-      for k, w in ipairs(edited) do
-        local src = map[k] and words[map[k]]
-        if src then w.s, w.e = start + src.s, start + src.e end
-      end
-      timing.fillGaps(edited, fallback)
-      local c = { text = flat, s = start, e = start + dur, words = edited }
-      local display = style.displayText(flat, preset.look)
-      c.display = chunk.lineBreak(display, preset.layout.maxCharsPerLine, preset.layout.maxLines)
-      if M.styleItem(item, c, preset, baseCompPath) then done = done + 1 end
-    end
+    if M.restyleItem(item, preset, baseCompPath) then done = done + 1 end
     if onProgress then onProgress(i, #items) end
   end
   return done
+end
+
+-- Caption clips (made by this tool) on a track, optionally only those
+-- overlapping a frame range.
+function M.captionItems(timeline, track, range)
+  local out = {}
+  for _, item in ipairs(timeline:GetItemListInTrack("video", track) or {}) do
+    local s, e = item:GetStart(), item:GetEnd()
+    if not range or (s < range.e and e > range.s) then
+      local comp = item:GetFusionCompCount() > 0 and item:GetFusionCompByIndex(1)
+      local data = comp and comp:GetData(style.DATA_KEY)
+      if type(data) == "table" then out[#out + 1] = { item = item, data = data, s = s, e = e } end
+    end
+  end
+  return out
+end
+
+-- Make a caption track match `captions`. Clips whose caption is unchanged
+-- (same start, end within a frame or two, same text) are only restyled, so
+-- Inspector edits survive; the rest are removed and placed again.
+function M.update(project, timeline, track, template, captions, preset, baseCompPath, range, onProgress)
+  local existing = M.captionItems(timeline, track, range)
+  local byStart = {}
+  for _, x in ipairs(existing) do byStart[x.s] = x end
+  local keep, add, nextStarts = {}, {}, {}
+  for i, c in ipairs(captions) do
+    local x = byStart[c.s]
+    if x and not x.used and x.data.text == c.text and math.abs(x.e - c.e) <= 2 then
+      x.used = true
+      keep[#keep + 1] = x
+    else
+      add[#add + 1] = c
+      nextStarts[#add] = captions[i + 1] and captions[i + 1].s or math.huge
+    end
+  end
+  local remove = {}
+  for _, x in ipairs(existing) do
+    if not x.used then remove[#remove + 1] = x.item end
+  end
+  if #remove > 0 then timeline:DeleteClips(remove, false) end
+  local restyled, failed = 0, 0
+  for _, x in ipairs(keep) do
+    if M.restyleItem(x.item, preset, baseCompPath) then restyled = restyled + 1 else failed = failed + 1 end
+  end
+  local _, placeFailed = M.place(project, timeline, template, add, preset, baseCompPath, onProgress, track, nextStarts)
+  if type(placeFailed) == "string" then return nil, placeFailed end
+  return { restyled = restyled, added = #add, removed = #remove, failed = failed + (placeFailed or 0) }
 end
 
 -- Save the selected caption's comp as the look and animation of a preset.

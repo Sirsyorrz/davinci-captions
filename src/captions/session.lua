@@ -52,6 +52,7 @@ function M.save(timeline, track, state, editor)
     ranges = state.ranges,
     words = words,
     editor = editor,
+    split = state.split,
   }))
 end
 
