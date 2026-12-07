@@ -29,6 +29,8 @@ Restart Resolve if it was open. The script is under **Workspace > Scripts > DaVi
 2. Open DaVinci Captions, pick the subtitle track and the timing (Accurate needs chaptr), and click **Load subtitles**.
 3. Edit the captions in the **Captions** tab. One caption per line: move line breaks to merge or split captions, and fix words. Timing follows the words. **Re-split captions** throws your edits away and splits the subtitles again using the Layout settings on the Style tab, which is what you want after changing those.
 
+**In/Out points:** if the timeline has In and Out marks, Accurate only runs whisper between them and Generate only places captions between them. Do a long video in parts (say the first 30 minutes, then the next): each run adds to the timing from the earlier ones, and loading again over a part that's already done is instant.
+
 The loaded timing and your edited lines are saved per timeline, so closing the window or Resolve doesn't lose them, and loading the same subtitles again doesn't re-run whisper. If you change the subtitles in Resolve, the next load starts fresh.
 4. Pick a preset (or tweak it in the **Style** tab) and click **Generate captions**. They go on a new video track named Captions.
 

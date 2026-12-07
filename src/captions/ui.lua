@@ -374,9 +374,13 @@ function M.run(resolve, fu)
         itm.Tabs.CurrentIndex = 0
         status(msg)
       end
-      -- same subtitles as last time: reuse the words and the edited lines
-      if saved and (saved.accurate or settings.timing ~= "accurate") then
-        state.words, state.accurate = saved.words, saved.accurate
+      local range = pipeline.range(tl)
+      if saved then
+        state.words, state.accurate, state.ranges = saved.words, saved.accurate, saved.ranges
+      end
+      -- same subtitles as last time, and whisper (if wanted) already covers
+      -- this In/Out: reuse the words and the edited lines
+      if saved and (settings.timing ~= "accurate" or pipeline.covered(state, range)) then
         itm.Editor.PlainText = saved.editor or pipeline.regroup(state, rapi.fps(tl), current)
         editorInfo()
         itm.Tabs.CurrentIndex = 0
@@ -388,8 +392,11 @@ function M.run(resolve, fu)
         if not whisper.ready(tools) then
           return finish("Loaded with estimated timing: whisper was not found (see the Setup tab).")
         end
-        later("Rendering audio and running whisper. Resolve will be busy for a bit...", function()
-          local ok, msg = pipeline.accurate(resolve, project, tl, state, tools, settings.language)
+        local fps = rapi.fps(tl)
+        local what = range.whole and "the whole timeline" or string.format("In to Out (%s to %s)",
+          pipeline.timecode(range.s - tl:GetStartFrame(), fps), pipeline.timecode(range.e - tl:GetStartFrame(), fps))
+        later("Rendering audio and running whisper on " .. what .. ". Resolve will be busy for a bit...", function()
+          local ok, msg = pipeline.accurate(resolve, project, tl, state, tools, settings.language, range)
           resolve:OpenPage("edit")
           finish(ok and msg or ("Whisper failed, using estimated timing: " .. tostring(msg)))
         end)
@@ -527,7 +534,7 @@ function M.run(resolve, fu)
     if not saved then return end
     state = fresh
     state.track = sub
-    state.words, state.accurate = saved.words, saved.accurate
+    state.words, state.accurate, state.ranges = saved.words, saved.accurate, saved.ranges
     itm.Editor.PlainText = saved.editor or pipeline.regroup(state, rapi.fps(tl), current)
     editorInfo()
     status("Restored your captions from last time on this timeline.")

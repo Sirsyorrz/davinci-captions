@@ -168,5 +168,38 @@ do
   check("session round trip", back and back.words[1].e == 10.25 and back.words[2].text == "there." and back.editor:find("\n") and back.accurate == true)
 end
 
+do
+  local resolveApi = require("captions.resolve")
+  local function placed(len, limit, ratio) return math.floor(resolveApi.sourceLength(len, limit, ratio) / ratio + 0.5) end
+  check("60fps timeline halves source frames", resolveApi.sourceLength(87, 1000, 0.5) == 44)
+  check("60fps never overlaps next caption", placed(87, 87, 0.5) <= 87, placed(87, 87, 0.5))
+  check("30fps unchanged", resolveApi.sourceLength(87, 87, 1) == 87)
+  local worst = 0
+  for _, r in ipairs({ 30 / 24, 30 / 25, 30 / 50, 30 / 60, 30 / 120, 1 }) do
+    for len = math.ceil(1 / r), 400 do
+      local got = placed(len, len, r)
+      if got > len then worst = math.huge end
+      worst = math.max(worst, len - got)
+    end
+  end
+  check("placed length within 4 frames, never longer", worst <= 4, worst)
+  local pipeline = require("captions.pipeline")
+  local st = { ranges = { { s = 0, e = 1000 } } }
+  check("range covered", pipeline.covered(st, { s = 100, e = 900 }))
+  check("range not covered", not pipeline.covered(st, { s = 900, e = 1100 }))
+  check("timecode", pipeline.timecode(30 * 60 * 60, 60) == "30:00" and pipeline.timecode(60 * 3725, 60) == "1:02:05")
+end
+
+do
+  -- whisper missed the first subtitle entirely; the next match is 50s later
+  local fps = 60
+  local segs = { { text = "I'm recording by the way.", s = 32, e = 101 }, { text = "Yeah what type", s = 3000, e = 3100 } }
+  local est = timing.estimate(segs)
+  local timed = { { text = "yeah", s = 3000, e = 3030 }, { text = "what", s = 3030, e = 3060 }, { text = "type", s = 3060, e = 3100 } }
+  local out = timing.retime(est, timed, fps, segs)
+  check("unmatched line keeps its subtitle time", out[1].s >= 31.99 and out[5].e <= 101.01, out[1].s .. "-" .. out[5].e)
+  check("matched words keep whisper time", out[6].matched and out[6].s == 3000)
+end
+
 print(string.format("%d/%d passed", count - failures, count))
 os.exit(failures == 0 and 0 or 1)

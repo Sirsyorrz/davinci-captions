@@ -18,7 +18,7 @@ print("segments", #state.segments, "words", #state.words)
 if arg[3] == "accurate" then
   local tools = whisper.locate()
   print("tools", tools.whisper, tools.ffmpeg, tools.model)
-  print(pipeline.accurate(resolve, project, timeline, state, tools, "en", print))
+  print(pipeline.accurate(resolve, project, timeline, state, tools, "en", nil, print))
 end
 
 local editor = pipeline.regroup(state, rapi.fps(timeline), preset)

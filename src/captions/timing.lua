@@ -215,10 +215,23 @@ function M.fillGaps(out, fallback)
     else
       local j = i
       while j < n and not out[j + 1].s do j = j + 1 end
-      local from = i > 1 and out[i - 1].e or fallback[i].s
-      local to = j < n and out[j + 1].s or fallback[j].e
-      if to < from then to = from end
-      spread(out, i, j, from, to)
+      -- Keep the run where its subtitles put it, squeezed between the
+      -- matched neighbours only if it overlaps them. Spreading it across the
+      -- whole gap would stretch a line over minutes of silence.
+      local from = i > 1 and out[i - 1].e or -math.huge
+      local to = j < n and out[j + 1].s or math.huge
+      local fs, fe = fallback[i].s, fallback[j].e
+      local lo, hi = math.max(from, fs), math.min(to, fe)
+      if hi <= lo then
+        lo = from > -math.huge and from or fs
+        hi = math.min(to, lo + (fe - fs))
+        if hi < lo then hi = lo end
+      end
+      local scale = fe > fs and (hi - lo) / (fe - fs) or 0
+      for k = i, j do
+        out[k].s = lo + (fallback[k].s - fs) * scale
+        out[k].e = lo + (fallback[k].e - fs) * scale
+      end
       i = j + 1
     end
   end

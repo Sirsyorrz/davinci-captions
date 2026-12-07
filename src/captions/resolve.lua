@@ -98,7 +98,32 @@ local RESTORE_PRESET = "davinci-captions-restore"
 
 -- Renders the timeline's audio and returns the file path. The user's render
 -- settings are stashed in a temporary preset and put back afterwards.
-function M.renderAudio(resolve, project, dir, onTick)
+-- The timeline's In/Out as absolute frames { s, e } (e exclusive), or nil.
+-- GetMarkInOut counts from the timeline start; render settings don't.
+function M.markRange(timeline)
+  local marks = timeline:GetMarkInOut() or {}
+  local m = marks.audio or marks.video
+  if not m or not m["in"] or not m.out then return nil end
+  local base = timeline:GetStartFrame()
+  return { s = base + m["in"], e = base + m.out + 1 }
+end
+
+-- Rendering (In/Out is also the Deliver page's render range) and
+-- AppendToTimeline both wipe the user's marks; this puts them back.
+function M.saveMarks(timeline)
+  local marks = timeline:GetMarkInOut() or {}
+  return function()
+    timeline:ClearMarkInOut("all")
+    for _, kind in ipairs({ "video", "audio" }) do
+      local m = marks[kind]
+      if m and m["in"] and m.out then timeline:SetMarkInOut(m["in"], m.out, kind) end
+    end
+  end
+end
+
+function M.renderAudio(resolve, project, dir, range, onTick)
+  local restoreMarks = M.saveMarks(project:GetCurrentTimeline())
+  local page = resolve:GetCurrentPage()
   local name = "captions-audio"
   local path = util.join(dir, name .. ".mov")
   os.remove(path)
@@ -107,7 +132,9 @@ function M.renderAudio(resolve, project, dir, onTick)
   local ok, result, failure = pcall(function()
     project:SetCurrentRenderFormatAndCodec("mov", "ProRes422LT")
     project:SetRenderSettings({
-      SelectAllFrames = true,
+      SelectAllFrames = range == nil,
+      MarkIn = range and range.s or nil,
+      MarkOut = range and (range.e - 1) or nil,
       TargetDir = dir,
       CustomName = name,
       ExportVideo = false,
@@ -126,6 +153,9 @@ function M.renderAudio(resolve, project, dir, onTick)
     project:LoadRenderPreset(RESTORE_PRESET)
     project:DeleteRenderPreset(RESTORE_PRESET)
   end
+  -- marks set while the Deliver page is open don't stick
+  resolve:OpenPage(page ~= "deliver" and page or "edit")
+  restoreMarks()
   if not ok then return nil, tostring(result) end
   return result, failure
 end
@@ -210,20 +240,34 @@ function M.newCaptionTrack(timeline)
   return index
 end
 
+-- The template's source frames run at its own rate (30 fps), not the
+-- timeline's, so a length in timeline frames has to be converted. Rounding
+-- can make a clip a frame longer at most rates, so it is capped by the start
+-- of the next caption to keep clips from overlapping.
+function M.sourceLength(length, limit, ratio)
+  local src = math.max(1, math.floor(length * ratio + 0.5))
+  while src > 1 and math.floor(src / ratio + 0.5) > limit do src = src - 1 end
+  return src
+end
+
 function M.place(project, timeline, template, captions, preset, baseCompPath, onProgress)
   local track = M.newCaptionTrack(timeline)
   local pool = project:GetMediaPool()
+  local ratio = (tonumber(template:GetClipProperty("FPS")) or M.fps(timeline)) / M.fps(timeline)
   local infos = {}
-  for _, c in ipairs(captions) do
+  for i, c in ipairs(captions) do
+    local nextStart = captions[i + 1] and captions[i + 1].s or math.huge
     infos[#infos + 1] = {
       mediaPoolItem = template,
       startFrame = 0,
-      endFrame = c.e - c.s,
+      endFrame = M.sourceLength(c.e - c.s, nextStart - c.s, ratio),
       trackIndex = track,
       recordFrame = c.s,
     }
   end
+  local restoreMarks = M.saveMarks(timeline)
   local items = pool:AppendToTimeline(infos) or {}
+  restoreMarks()
   if #items == 0 then return nil, "Resolve did not place any captions. Is the timeline locked?" end
 
   local byStart = {}

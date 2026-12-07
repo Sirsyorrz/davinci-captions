@@ -15,7 +15,7 @@ local util = require("captions.util")
 local resolve = bmd.scriptapp("Resolve")
 local project, timeline = rapi.context(resolve)
 local state = pipeline.load(timeline, 1)
-print(pipeline.accurate(resolve, project, timeline, state, whisper.locate(), "en"))
+print(pipeline.accurate(resolve, project, timeline, state, whisper.locate(), "en", nil))
 local dir = rapi.renderDir(resolve)
 
 local only = os.getenv("ONLY")

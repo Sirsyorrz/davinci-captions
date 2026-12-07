@@ -28,6 +28,8 @@ end
 function M.load(timeline, track, segments)
   local data = util.deserialize(util.read(path(timeline, track)))
   if type(data) ~= "table" or data.signature ~= M.signature(segments) then return nil end
+  -- sessions from before In/Out support ran whisper on the whole timeline
+  if data.accurate and not data.ranges then data.ranges = { { s = -1e12, e = 1e12 } } end
   return data
 end
 
@@ -41,6 +43,7 @@ function M.save(timeline, track, state, editor)
   util.write(path(timeline, track), util.serialize({
     signature = M.signature(state.segments),
     accurate = state.accurate,
+    ranges = state.ranges,
     words = words,
     editor = editor,
   }))

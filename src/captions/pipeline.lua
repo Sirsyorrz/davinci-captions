@@ -21,24 +21,67 @@ function M.load(timeline, subtitleTrack)
   return { segments = segments, words = timing.estimate(segments), accurate = false }
 end
 
-function M.accurate(resolve, project, timeline, state, tools, language, status)
+-- Whole timeline, or just In to Out when marks are set.
+function M.range(timeline)
+  return rapi.markRange(timeline) or { s = timeline:GetStartFrame(), e = timeline:GetEndFrame() + 1, whole = true }
+end
+
+-- Whether whisper already ran over all of `range` for this state.
+function M.covered(state, range)
+  for _, r in ipairs(state.ranges or {}) do
+    if r.s <= range.s and r.e >= range.e then return true end
+  end
+  return false
+end
+
+local function inRange(seg, range)
+  return seg.s < range.e and seg.e > range.s
+end
+
+-- Runs whisper over the range and retimes the words of the subtitles inside
+-- it. Words outside keep the timing they had, so ranges can be done one at a
+-- time and add up.
+function M.accurate(resolve, project, timeline, state, tools, language, range, status)
   status = status or function() end
+  range = range or M.range(timeline)
+  local fps = rapi.fps(timeline)
+  local indexes = {}
+  for i, w in ipairs(state.words) do
+    if inRange(state.segments[w.seg], range) then indexes[#indexes + 1] = i end
+  end
+  if #indexes == 0 then return false, "There are no subtitles between In and Out" end
   local dir = rapi.renderDir(resolve)
   if not dir then return false, "No writable Media Storage location to render audio into" end
   status("Rendering timeline audio...")
-  local media, err = rapi.renderAudio(resolve, project, dir)
+  local media, err = rapi.renderAudio(resolve, project, dir, not range.whole and range or nil)
   if not media then return false, err end
   status("Running whisper (this can take a minute)...")
   local csv
   csv, err = whisper.transcribe(tools, media, dir, language)
   os.remove(media)
   if not csv then return false, err end
-  local timed = timing.parseWhisperCsv(csv, rapi.fps(timeline), timeline:GetStartFrame())
-  state.words = timing.retime(state.words, timed, rapi.fps(timeline), state.segments)
-  state.accurate = true
+  local timed = timing.parseWhisperCsv(csv, fps, range.s)
+  local subset = {}
+  for k, i in ipairs(indexes) do subset[k] = state.words[i] end
+  local retimed = timing.retime(subset, timed, fps, state.segments)
   local matched = 0
-  for _, w in ipairs(state.words) do if w.matched then matched = matched + 1 end end
-  return true, string.format("Matched %d of %d words to the audio", matched, #state.words)
+  for k, i in ipairs(indexes) do
+    state.words[i] = retimed[k]
+    if retimed[k].matched then matched = matched + 1 end
+  end
+  state.accurate = true
+  state.ranges = state.ranges or {}
+  table.insert(state.ranges, { s = range.s, e = range.e })
+  return true, string.format("Matched %d of %d words to the audio%s", matched, #indexes,
+    range.whole and "" or (" between In and Out (" .. M.timecode(range.s - timeline:GetStartFrame(), fps) ..
+      " to " .. M.timecode(range.e - timeline:GetStartFrame(), fps) .. ")"))
+end
+
+function M.timecode(frames, fps)
+  local total = math.floor(frames / fps + 0.5)
+  local h, m, s = math.floor(total / 3600), math.floor(total / 60) % 60, total % 60
+  if h > 0 then return string.format("%d:%02d:%02d", h, m, s) end
+  return string.format("%d:%02d", m, s)
 end
 
 function M.regroup(state, fps, preset)
@@ -54,6 +97,15 @@ function M.generate(resolve, project, timeline, state, editorText, preset, onPro
   local words, caps = chunk.fromEditorText(editorText, state.words)
   if #caps == 0 then return nil, "There are no captions to place" end
   local captions = rapi.buildCaptions(words, caps, fps, preset)
+  local range = rapi.markRange(timeline)
+  if range then
+    local inside = {}
+    for _, c in ipairs(captions) do
+      if inRange(c, range) then inside[#inside + 1] = c end
+    end
+    captions = inside
+    if #captions == 0 then return nil, "There are no captions between In and Out" end
+  end
   resolve:OpenPage("edit")
   local track, failed = rapi.place(project, timeline, template, captions, preset, a.base, onProgress)
   if not track then return nil, failed end
