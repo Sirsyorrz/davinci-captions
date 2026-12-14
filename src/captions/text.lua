@@ -11,7 +11,7 @@ function M.words(s)
 end
 
 -- Matching key: case, punctuation and apostrophe style don't matter when
--- lining up whisper output with what Resolve transcribed.
+-- lining up edited words with the ones they came from.
 function M.key(word)
   local k = word:lower():gsub("\226\128\153", "'"):gsub("[^%w']", ""):gsub("'", "")
   return k

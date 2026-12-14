@@ -2,7 +2,6 @@
 local util = require("captions.util")
 local timing = require("captions.timing")
 local chunk = require("captions.chunk")
-local whisper = require("captions.whisper")
 local rapi = require("captions.resolve")
 local sync = require("captions.sync")
 local text = require("captions.text")
@@ -21,71 +20,11 @@ end
 
 function M.load(timeline, subtitleTrack)
   local segments = rapi.readSubtitles(timeline, subtitleTrack)
-  return { segments = segments, words = timing.estimate(segments), accurate = false }
-end
-
--- Whole timeline, or just In to Out when marks are set.
-function M.range(timeline)
-  return rapi.markRange(timeline) or { s = timeline:GetStartFrame(), e = timeline:GetEndFrame() + 1, whole = true }
-end
-
--- Whether whisper already ran over all of `range` for this state.
-function M.covered(state, range)
-  for _, r in ipairs(state.ranges or {}) do
-    if r.s <= range.s and r.e >= range.e then return true end
-  end
-  return false
+  return { segments = segments, words = timing.estimate(segments) }
 end
 
 local function inRange(seg, range)
   return seg.s < range.e and seg.e > range.s
-end
-
--- Runs whisper over the range and retimes the words of the subtitles inside
--- it. Words outside keep the timing they had, so ranges can be done one at a
--- time and add up.
-function M.accurate(resolve, project, timeline, state, tools, language, range, status)
-  status = status or function() end
-  range = range or M.range(timeline)
-  local fps = rapi.fps(timeline)
-  local indexes = {}
-  for i, w in ipairs(state.words) do
-    local seg = state.segments[w.seg]
-    if seg and inRange(seg, range) then indexes[#indexes + 1] = i end
-  end
-  if #indexes == 0 then return false, "There are no subtitles between In and Out" end
-  local dir = rapi.renderDir(resolve)
-  if not dir then return false, "No writable Media Storage location to render audio into" end
-  status("Rendering timeline audio...")
-  local media, err = rapi.renderAudio(resolve, project, dir, not range.whole and range or nil)
-  if not media then return false, err end
-  status("Running whisper (this can take a minute)...")
-  local csv
-  csv, err = whisper.transcribe(tools, media, dir, language)
-  os.remove(media)
-  if not csv then return false, err end
-  local timed = timing.parseWhisperCsv(csv, fps, range.s)
-  local subset = {}
-  for k, i in ipairs(indexes) do subset[k] = state.words[i] end
-  local retimed = timing.retime(subset, timed, fps, state.segments)
-  local matched = 0
-  for k, i in ipairs(indexes) do
-    state.words[i] = retimed[k]
-    if retimed[k].matched then matched = matched + 1 end
-  end
-  state.accurate = true
-  state.ranges = state.ranges or {}
-  table.insert(state.ranges, { s = range.s, e = range.e })
-  return true, string.format("Matched %d of %d words to the audio%s", matched, #indexes,
-    range.whole and "" or (" between In and Out (" .. M.timecode(range.s - timeline:GetStartFrame(), fps) ..
-      " to " .. M.timecode(range.e - timeline:GetStartFrame(), fps) .. ")"))
-end
-
-function M.timecode(frames, fps)
-  local total = math.floor(frames / fps + 0.5)
-  local h, m, s = math.floor(total / 3600), math.floor(total / 60) % 60, total % 60
-  if h > 0 then return string.format("%d:%02d:%02d", h, m, s) end
-  return string.format("%d:%02d", m, s)
 end
 
 function M.regroup(state, fps, preset)
@@ -601,9 +540,16 @@ end
 -- it). A line deleted from the list comes back, since the clip is still
 -- there. Returns the new editor text, the hand-made clip of each caption
 -- index that has one (Apply restyles those instead of placing them) and how
--- many were synced.
-function M.syncManual(timeline, state, editorText)
-  local manual = handMade(state)
+-- many were synced. `only`: a set of clip ids to limit it to.
+function M.syncManual(timeline, state, editorText, only)
+  local function mine()
+    local out = {}
+    for _, m in ipairs(handMade(state)) do
+      if not only or only[m.id] then out[#out + 1] = m end
+    end
+    return out
+  end
+  local manual = mine()
   if #manual == 0 then return editorText, {}, 0 end
   local byTrack = {}
   local function itemFor(m)
@@ -623,7 +569,7 @@ function M.syncManual(timeline, state, editorText)
   end
   if #readd > 0 then
     editorText = M.adopt(state, editorText, readd)
-    manual = handMade(state)
+    manual = mine()
     capOf = handMadeCaptions(state, editorText)
   end
   local lines = splitLines(editorText)
@@ -852,7 +798,7 @@ function M.staleOwn(fresh, own, alive, fps)
 end
 
 -- Words for a fresh load: the saved words of every subtitle the session
--- still has (they carry whisper timing), the freshly read ones for any it
+-- still has (they carry its timing), the freshly read ones for any it
 -- lost, and the words of captions the user made. Returns the words and how
 -- many subtitles had to be filled in.
 function M.mergeWords(fresh, saved)
@@ -883,19 +829,88 @@ function M.mergeWords(fresh, saved)
   return out, filled
 end
 
+-- Which of `captions` each clip placed from the list shows now: same words
+-- nearest its first start, else (its line was edited) the free caption
+-- covering most of the clip. `taken`: caption indexes already on a clip.
+-- Returns { [id] = caption index } for the ids in `wanted`.
+local function listCaptions(timeline, state, captions, taken, wanted)
+  local reach = math.floor(10 * rapi.fps(timeline))
+  local out, edited = {}, {}
+  for _, records in pairs(state.clips or {}) do
+    for id, rec in pairs(records) do
+      if not rec.seg then
+        local best, bestD
+        for i, c in ipairs(captions) do
+          local d = math.abs((c.origS or c.s) - rec.origS)
+          if not taken[i] and sync.key(c.text) == rec.key and d <= reach and (not bestD or d < bestD) then best, bestD = i, d end
+        end
+        if best then
+          taken[best] = true
+          if wanted[id] then out[id] = best end
+        elseif wanted[id] then
+          edited[#edited + 1] = { id = id, item = wanted[id] }
+        end
+      end
+    end
+  end
+  for _, x in ipairs(edited) do
+    local s, e = x.item:GetStart(), x.item:GetEnd()
+    local best, bestO = nil, 0
+    for i, c in ipairs(captions) do
+      local o = math.min(c.e, e) - math.max(c.s, s)
+      if not taken[i] and o > bestO and o * 2 >= math.min(c.e - c.s, e - s) then best, bestO = i, o end
+    end
+    if best then taken[best], out[x.id] = true, best end
+  end
+  return out
+end
+
+-- Put a list caption's text and words on a clip placed from the list.
+local function retext(state, item, rec, c)
+  local comp, tool = rapi.clipText(item)
+  local data = comp and comp:GetData(style.DATA_KEY)
+  if not tool or type(data) ~= "table" then return false end
+  local rel = {}
+  for _, w in ipairs(c.words) do rel[#rel + 1] = { text = w.text, s = w.s - c.s, e = w.e - c.s } end
+  data.text, data.words, data.origS = c.text, rel, c.origS or c.s
+  comp:SetData(style.DATA_KEY, data)
+  style.setText(comp, tool, c.text)
+  sync.retarget(state, rec, sync.key(c.text), c.origS or c.s)
+  return true
+end
+
 -- Restyle only the given clips (the ones selected on the timeline) with
--- the preset, keeping their text and timing. A Text+ this tool didn't make
--- is tagged first, its words spread over it. The list isn't touched; clips
--- on a followed track are picked up there as usual. Returns how many were
--- restyled and how many selected clips aren't Text+.
-function M.applySelected(items, preset)
+-- the preset, keeping their timing. With a list loaded, edits made to their
+-- lines in it are applied too, like Apply to track does: a clip placed from
+-- the list takes its line's text, a hand-made one is synced both ways. A
+-- Text+ this tool didn't make is tagged first, its words spread over it.
+-- Returns { done, skipped (not Text+), updated (text changed), editor }.
+function M.applySelected(timeline, state, editorText, items, preset)
   local a = M.assets()
-  local done, skipped = 0, 0
+  local r = { done = 0, skipped = 0, updated = 0, editor = editorText }
+  if state and state.words and editorText then
+    local wanted = {}
+    for _, item in ipairs(items) do wanted[item:GetUniqueId()] = item end
+    local editor, _, synced = M.syncManual(timeline, state, editorText, wanted)
+    r.editor, r.updated = editor, synced
+    local captions = M.allCaptions(timeline, state, r.editor, preset)
+    local taken = {}
+    for k in pairs(M.liveHandMade(state, r.editor)) do
+      for i, c in ipairs(captions) do
+        if c.line == k then taken[i] = true end
+      end
+    end
+    for id, i in pairs(listCaptions(timeline, state, captions, taken, wanted)) do
+      local rec = M.findRecord(state, id)
+      local c = captions[i]
+      if sync.key(c.text) ~= rec.key and retext(state, wanted[id], rec, c) then r.updated = r.updated + 1 end
+    end
+  end
   for _, item in ipairs(items) do
     local comp, _, raw = rapi.clipText(item)
     local shown = flatten(raw)
     if not comp or shown == "" then
-      skipped = skipped + 1
+      r.skipped = r.skipped + 1
     else
       local data = comp:GetData(style.DATA_KEY)
       if type(data) ~= "table" or type(data.words) ~= "table" then
@@ -903,10 +918,256 @@ function M.applySelected(items, preset)
         for _, w in ipairs(spreadWords(shown, 0, item:GetDuration())) do rel[#rel + 1] = w end
         rapi.adoptItem(item, shown, rel)
       end
-      if rapi.restyleItem(item, preset, a.base) then done = done + 1 else skipped = skipped + 1 end
+      if rapi.restyleItem(item, preset, a.base) then r.done = r.done + 1 else r.skipped = r.skipped + 1 end
     end
   end
-  return done, skipped
+  return r
+end
+
+-- Where the list's captions are on the timeline: { [caption number] =
+-- { id, item, track, rec, exact } } for those that have a clip. Clips placed
+-- from the list are found by their words, nearest their first start
+-- (`exact`), or by overlap when their line was edited since; clips the user
+-- made through their words. Also returns the captions.
+function M.clipIndex(timeline, state, editorText, preset)
+  local captions = M.allCaptions(timeline, state, editorText, preset)
+  local live = {}
+  for trackKey, records in pairs(state.clips or {}) do
+    local track = tonumber(trackKey)
+    if track and next(records) then
+      local ids = rapi.itemIds(timeline, track)
+      for id, rec in pairs(records) do
+        if ids[id] then live[#live + 1] = { id = id, item = ids[id], track = track, rec = rec } end
+      end
+    end
+  end
+  table.sort(live, function(a, b) return a.rec.origS < b.rec.origS end)
+  local out = {}
+  local anyOwn = false
+  for _, x in ipairs(live) do anyOwn = anyOwn or x.rec.seg ~= nil end
+  -- matching hand-made clips reads the whole list again; most lists have none
+  local capOf = anyOwn and select(2, M.liveHandMade(state, editorText)) or {}
+  for _, x in ipairs(live) do
+    local k = x.rec.seg and capOf[x.rec.seg]
+    if k then
+      x.exact = true
+      out[k] = x
+    end
+  end
+  local byKey = {}
+  for i, c in ipairs(captions) do
+    local key = sync.key(c.text)
+    byKey[key] = byKey[key] or {}
+    table.insert(byKey[key], i)
+  end
+  local reach = math.floor(10 * rapi.fps(timeline))
+  local edited = {}
+  for _, x in ipairs(live) do
+    if not x.rec.seg then
+      local best, bestD
+      for _, i in ipairs(byKey[x.rec.key] or {}) do
+        local c = captions[i]
+        local d = math.abs((c.origS or c.s) - x.rec.origS)
+        if not out[c.line] and d <= reach and (not bestD or d < bestD) then best, bestD = c, d end
+      end
+      if best then
+        x.exact = true
+        out[best.line] = x
+      else
+        edited[#edited + 1] = x
+      end
+    end
+  end
+  for _, x in ipairs(edited) do
+    local s, e = x.item:GetStart(), x.item:GetEnd()
+    local best, bestO = nil, 0
+    for _, c in ipairs(captions) do
+      local o = math.min(c.e, e) - math.max(c.s, s)
+      if not out[c.line] and o > bestO and o * 2 >= math.min(c.e - c.s, e - s) then best, bestO = c, o end
+    end
+    if best then out[best.line] = x end
+  end
+  return out, captions
+end
+
+-- Move caption clips ({ id, item, track, rec } from M.clipIndex) to another
+-- video track, one per speaker say; nil makes a new track. Their records
+-- follow them. Returns how many moved, the track and why any couldn't be.
+function M.moveClips(project, timeline, state, clips, toTrack)
+  local template, err = rapi.ensureTemplate(project, M.assets().drb)
+  if not template then return nil, err end
+  if not toTrack then
+    timeline:AddTrack("video")
+    toTrack = timeline:GetTrackCount("video")
+    timeline:SetTrackName("video", toTrack, rapi.TRACK_NAME .. " " .. toTrack)
+  end
+  local moved, problems = 0, {}
+  for _, x in ipairs(clips) do
+    if x.track ~= toTrack then
+      local new, why = rapi.moveItem(project, timeline, template, x.item, toTrack)
+      if new then
+        sync.records(state, x.track)[x.id] = nil
+        x.rec.s, x.rec.e = new:GetStart(), new:GetEnd()
+        sync.records(state, toTrack)[new:GetUniqueId()] = x.rec
+        moved = moved + 1
+      else
+        problems[#problems + 1] = why
+      end
+    end
+  end
+  for key, records in pairs(state.clips or {}) do
+    if not next(records) then state.clips[key] = nil end
+  end
+  return moved, toTrack, problems
+end
+
+-- First differing line and the last differing line in each list (`same`
+-- compares two lines), so old a..bo became new a..bn.
+function M.changedRegion(oldLines, newLines, same)
+  same = same or function(x, y) return x == y end
+  local a = 1
+  while a <= #oldLines and a <= #newLines and same(oldLines[a], newLines[a]) do a = a + 1 end
+  local bo, bn = #oldLines, #newLines
+  while bo >= a and bn >= a and same(oldLines[bo], newLines[bn]) do bo, bn = bo - 1, bn - 1 end
+  return a, bo, bn
+end
+
+local function captionsIn(lineOf, a, b)
+  local out = {}
+  for k, line in ipairs(lineOf) do
+    if line >= a and line <= b then out[#out + 1] = k end
+  end
+  return out
+end
+
+-- More captions than this changed at once (a paste, Select All + Delete)
+-- are left for Apply to track rather than rebuilt while typing.
+M.LIVE_LIMIT = 20
+
+-- Put an edit made in the list straight onto the timeline. `oldText` is the
+-- list the timeline matches, `newText` the list now. A line whose words
+-- changed has its clip retexted where it is, with the preset it was styled
+-- with. Lines split, merged, added or removed have their clips replaced on
+-- the track the first of them was on. Clips the user made only take the
+-- new text and are never removed. Returns { retexted, added, removed,
+-- untouched (changed lines with no clip) }, plus `tooBig` (the number of
+-- captions) when more than M.LIVE_LIMIT changed and nothing was done.
+function M.liveEdit(project, timeline, state, oldText, newText, preset)
+  local r = { retexted = 0, added = 0, removed = 0, untouched = 0, failed = 0 }
+  if not state.clips or not next(state.clips) then return r end
+  local oldLines, newLines = splitLines(oldText), splitLines(newText)
+  local a, bo, bn = M.changedRegion(oldLines, newLines, function(x, y) return flatten(x) == flatten(y) end)
+  local oldOf, newOf = M.captionLines(oldLines), M.captionLines(newLines)
+  local oldKs, newKs = captionsIn(oldOf, a, bo), captionsIn(newOf, a, bn)
+  if #oldKs == 0 and #newKs == 0 then return r end
+  if math.max(#oldKs, #newKs) > M.LIVE_LIMIT then
+    r.tooBig = math.max(#oldKs, #newKs)
+    return r
+  end
+  local clips = M.clipIndex(timeline, state, oldText, preset)
+  local captions = M.allCaptions(timeline, state, newText, preset)
+  local byLine = {}
+  for _, c in ipairs(captions) do byLine[c.line] = c end
+  local base = M.assets().base
+
+  if #oldKs == #newKs then
+    for n, k in ipairs(oldKs) do
+      local x, c = clips[k], byLine[newKs[n]]
+      local line = newLines[newOf[newKs[n]]]
+      if not x or not c then
+        r.untouched = r.untouched + 1
+      elseif flatten(oldLines[oldOf[k]]) ~= flatten(line) then
+        if x.rec.seg then
+          local comp, tool = rapi.clipText(x.item)
+          if tool then
+            local flat = flatten(line)
+            style.setText(comp, tool, text.trim(line))
+            M.setManualText(state, x.rec, flat)
+            local data = comp:GetData(style.DATA_KEY)
+            if type(data) == "table" then
+              data.text = flat
+              comp:SetData(style.DATA_KEY, data)
+            end
+            r.retexted = r.retexted + 1
+          end
+        elseif retext(state, x.item, x.rec, c) and rapi.restyleItem(x.item, rapi.clipPreset(x.item, preset), base) then
+          r.retexted = r.retexted + 1
+        else
+          r.failed = r.failed + 1
+        end
+      end
+    end
+    return r
+  end
+
+  local old = {}
+  for _, k in ipairs(oldKs) do
+    local x = clips[k]
+    if x and not x.rec.seg then old[#old + 1] = x end
+  end
+  -- only lines added between captions that are on the timeline as listed,
+  -- so a list re-split since Generate doesn't get pieces placed in it
+  local before = 0
+  for _, line in ipairs(oldOf) do
+    if line < a then before = before + 1 end
+  end
+  local prev, nxt = clips[before], clips[before + #oldKs + 1]
+  local anchor = old[1] or (prev and prev.exact and prev) or (nxt and nxt.exact and nxt)
+  if not anchor then
+    r.untouched = #newKs
+    return r
+  end
+  local track = anchor.track
+  local ownNew = M.liveHandMade(state, newText)
+  local fresh = {}
+  for _, k in ipairs(newKs) do
+    if byLine[k] and not ownNew[k] then fresh[#fresh + 1] = byLine[k] end
+  end
+  local owned, others = {}, {}
+  for _, x in ipairs(old) do
+    if x.track == track then owned[x.id] = x.rec else others[#others + 1] = x end
+  end
+  if #others > 0 then
+    local items = {}
+    for _, x in ipairs(others) do
+      items[#items + 1] = x.item
+      sync.records(state, x.track)[x.id] = nil
+      sync.unpin(state, x.rec)
+    end
+    timeline:DeleteClips(items, false)
+  end
+  local range
+  local function widen(s, e)
+    range = range or { s = s, e = e }
+    range.s, range.e = math.min(range.s, s), math.max(range.e, e)
+  end
+  for _, x in ipairs(old) do widen(x.item:GetStart(), x.item:GetEnd()) end
+  for _, c in ipairs(fresh) do widen(c.s, c.e) end
+  if not range then return r end
+  local template, err = rapi.ensureTemplate(project, M.assets().drb)
+  if not template then return nil, err end
+  local look = rapi.clipPreset(anchor.item, preset)
+  local u, uerr = rapi.update(project, timeline, track, template, fresh, look, base, range, nil, owned)
+  if not u then return nil, uerr end
+  local records = sync.records(state, track)
+  for _, id in ipairs(u.removedIds) do
+    if records[id] then sync.unpin(state, records[id]) end
+    records[id] = nil
+  end
+  sync.record(state, track, u.kept)
+  sync.record(state, track, u.placed)
+  local colour = rapi.trackColour(timeline, track)
+  if colour and #u.placed > 0 then
+    local ids = rapi.itemIds(timeline, track)
+    for _, p in ipairs(u.placed) do
+      if ids[p.id] then ids[p.id]:SetClipColor(colour) end
+    end
+  end
+  for key, recs in pairs(state.clips or {}) do
+    if not next(recs) then state.clips[key] = nil end
+  end
+  r.added, r.removed, r.failed = u.added, #u.removedIds + #others, u.failed
+  return r
 end
 
 return M

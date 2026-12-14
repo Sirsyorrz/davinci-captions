@@ -8,7 +8,6 @@ for i = 3, #arg do frames[#frames + 1] = tonumber(arg[i]) end
 
 local pipeline = require("captions.pipeline")
 local presets = require("captions.presets")
-local whisper = require("captions.whisper")
 local rapi = require("captions.resolve")
 local util = require("captions.util")
 
@@ -16,7 +15,6 @@ local resolve = bmd.scriptapp("Resolve")
 dofile(arg[1] .. "/../tests/guard.lua")(resolve)
 local project, timeline = rapi.context(resolve)
 local state = pipeline.load(timeline, 1)
-print(pipeline.accurate(resolve, project, timeline, state, whisper.locate(), "en", nil))
 local dir = rapi.renderDir(resolve)
 
 local only = os.getenv("ONLY")

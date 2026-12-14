@@ -2,7 +2,6 @@ local util = require("captions.util")
 local text = require("captions.text")
 local presets = require("captions.presets")
 local pipeline = require("captions.pipeline")
-local whisper = require("captions.whisper")
 local rapi = require("captions.resolve")
 local session = require("captions.session")
 local chunk = require("captions.chunk")
@@ -14,13 +13,13 @@ local colour = require("captions.colour")
 local M = {}
 
 local SETTINGS_FILE = util.join(util.dataDir(), "settings.lua")
-local LANGUAGES = { "auto", "en", "es", "fr", "de", "it", "pt", "nl", "pl", "ru", "ja", "ko", "zh", "ar", "hi", "tr", "sv", "da", "no", "fi" }
-local TIMINGS = { "accurate", "estimated" }
-local TIMING_LABELS = { accurate = "Accurate (whisper from chaptr)", estimated = "Estimated (instant)" }
 
 local function loadSettings()
   local s = util.deserialize(util.read(SETTINGS_FILE)) or {}
-  return util.merge({ tools = {}, language = "auto", preset = "YouTube Clean", timing = "accurate" }, s)
+  local merged = util.merge({ preset = "YouTube Clean" }, s)
+  -- left over from accurate timing, which was removed
+  merged.tools, merged.language, merged.timing = nil, nil, nil
+  return merged
 end
 
 local function saveSettings(s)
@@ -86,6 +85,33 @@ local FIELDS = {
 
 local SPLIT_FIELDS = { MaxChars = true, MaxLines = true, MaxWords = true, MaxSeconds = true }
 
+local EDITOR_TEXT = "#D6D6D6"
+local MENU_SLOTS = 16
+
+local function escapeHtml(s)
+  return (s:gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;"):gsub('"', "&quot;"))
+end
+
+-- The editor's text with every line wrapped in a link naming its line, so a
+-- right-click can be traced to a line: the TextEdit has no way to tell a
+-- script where its cursor or scroll position is, but it can name the link
+-- under a point. Lines are joined with <br> in a pre body so the plain text
+-- reads back exactly as it went in.
+local function anchoredHtml(lines)
+  local out = {}
+  for i, line in ipairs(lines) do
+    out[i] = line:match("%S") and string.format('<a href="L%d" style="color:%s;text-decoration:none">%s</a>', i, EDITOR_TEXT, escapeHtml(line))
+      or escapeHtml(line)
+  end
+  return '<body style="white-space:pre">' .. table.concat(out, "<br>") .. "</body>"
+end
+
+local function splitAll(s)
+  local lines = {}
+  for line in (s .. "\n"):gmatch("([^\n]*)\n") do lines[#lines + 1] = line end
+  return lines
+end
+
 local function indexOf(list, value)
   for i, v in ipairs(list) do if v == value then return i end end
   return 1
@@ -126,7 +152,9 @@ function M.run(resolve, fu)
     ui:Label({ Text = "One caption per line: edit words, or move line breaks to merge and split. Timeline edits sync back here.",
       Weight = 0, ToolTip = "Timing follows the words. Captions you delete, move or trim on the timeline are updated here too. The caption under the playhead is highlighted." }),
     ui:TextEdit({ ID = "Editor", Font = ui:Font({ Family = "Monospace", PixelSize = 13 }), LineWrapMode = "NoWrap",
-      StyleSheet = "QTextEdit { selection-background-color: #FFD400; selection-color: #111111; }" }),
+      ContextMenuPolicy = "CustomContextMenu", AcceptRichText = false,
+      ToolTip = "Right-click a caption to move its clip to another track or jump to it.",
+      StyleSheet = "QTextEdit { color: " .. EDITOR_TEXT .. "; selection-background-color: #FFD400; selection-color: #111111; }" }),
     row(ui:Button({ ID = "Regroup", Text = "Re-split captions",
       ToolTip = "Throw away the lines above and split the subtitles into captions again, using the Layout settings on the Style tab (characters per line, lines, max words, seconds). Use it after changing those settings." }),
       ui:Button({ ID = "ResolveLines", Text = "Use Resolve's lines",
@@ -221,45 +249,39 @@ function M.run(resolve, fu)
     ui:VGap(0, 1),
   })
 
-  local setupPage = ui:VGroup({
-    ui:Label({ Text = "Accurate timing uses whisper, ffmpeg and the speech model that chaptr installs. They are found automatically; set a path here only if that fails.", WordWrap = true, Weight = 0 }),
-    row(L("whisper-cli"), ui:LineEdit({ ID = "WhisperPath" })),
-    row(L("ffmpeg"), ui:LineEdit({ ID = "FfmpegPath" })),
-    row(L("Model"), ui:LineEdit({ ID = "ModelPath" })),
-    row(L("Language"), ui:ComboBox({ ID = "Language" }), ui:Button({ ID = "Detect", Text = "Detect again" })),
-    ui:Label({ ID = "ToolsInfo", Text = "", WordWrap = true, Weight = 0 }),
-    ui:Label({ Text = "Presets folder: " .. presets.dir(), WordWrap = true, Weight = 0 }),
-    ui:VGap(0, 1),
-  })
-
   local win = disp:AddWindow({
     ID = "DavinciCaptions",
     WindowTitle = "DaVinci Captions",
     Geometry = { 160, 100, 920, 780 },
+    -- the editor passes right-clicks up to the window
+    Events = { MousePress = true, Close = true },
   }, ui:VGroup({
-    row(L("Subtitles"), ui:ComboBox({ ID = "SubTrack" }), L("Timing", 50), ui:ComboBox({ ID = "Timing" }), ui:Button({ ID = "Load", Text = "Load subtitles" })),
+    row(L("Subtitles"), ui:ComboBox({ ID = "SubTrack" }), ui:Button({ ID = "Load", Text = "Load subtitles" })),
     row(L("Preset"), ui:ComboBox({ ID = "Preset" }), ui:LineEdit({ ID = "PresetName", PlaceholderText = "Preset name" }),
-      ui:Button({ ID = "Save", Text = "Save" }), ui:Button({ ID = "Capture", Text = "Use selected Text+" }), ui:Button({ ID = "Delete", Text = "Delete" })),
+      ui:Button({ ID = "Save", Text = "Save", ToolTip = "Save the Style tab as a preset with this name, in " .. presets.dir() }), ui:Button({ ID = "Capture", Text = "Use selected Text+" }), ui:Button({ ID = "Delete", Text = "Delete" })),
     ui:TabBar({ ID = "Tabs", Weight = 0 }),
-    ui:Stack({ ID = "Pages" }, { captionsPage, stylePage, setupPage }),
+    ui:Stack({ ID = "Pages" }, { captionsPage, stylePage }),
     row(ui:Button({ ID = "Generate", Text = "Generate captions", MinimumSize = { 160, 28 } }), ui:HGap(20),
       L("Update", 50), ui:ComboBox({ ID = "RestyleTrack" }),
       ui:ComboBox({ ID = "TrackColour", ToolTip = "Colour of the clips on this caption track (Resolve doesn't let scripts set the track header colour, so every clip on the track gets it). Changes straight away." }),
       ui:Button({ ID = "Restyle", Text = "Apply to track",
-        ToolTip = "Make the captions on this track match the Captions list and the current preset. Lines you split, merged or reworded are rebuilt; unchanged captions are only restyled, keeping text you edited in the Inspector. Limited to In/Out when set." }),
+        ToolTip = "Restyle every caption on this track with the current preset and place any lines of the Captions list that aren't on the timeline. Edits to the list already reach the timeline as you type; this is for style changes and big edits. Limited to In/Out when set." }),
       ui:Button({ ID = "RestyleSelected", Text = "Apply to selected",
-        ToolTip = "Restyle only the Text+ clips selected on the timeline with the current preset, keeping their text and timing. The Captions list isn't changed." })),
+        ToolTip = "Restyle only the Text+ clips selected on the timeline with the current preset, keeping their timing. Words fixed in their lines of the Captions list are applied too; no clips are added or removed." })),
     ui:Label({ ID = "Status", Text = "", WordWrap = true, Weight = 0 }),
   }))
   local timer = ui:Timer({ ID = "Work", Interval = 50, SingleShot = true })
   local previewTimer = ui:Timer({ ID = "Preview", Interval = 150, SingleShot = true })
+  -- list edits go to the timeline once typing pauses
+  local liveTimer = ui:Timer({ ID = "Live", Interval = 1000, SingleShot = true })
+  local runLive
   local pollTimer = ui:Timer({ ID = "Poll", Interval = 400 })
   local poll
 
   local updatePreview
 
   local itm = win:GetItems()
-  for _, name in ipairs({ "Captions", "Style", "Setup" }) do itm.Tabs:AddTab(name) end
+  for _, name in ipairs({ "Captions", "Style" }) do itm.Tabs:AddTab(name) end
 
   local function status(msg)
     itm.Status.Text = msg or ""
@@ -284,6 +306,8 @@ function M.run(resolve, fu)
   function disp.On.Timeout(ev)
     if ev and ev.who == "Preview" then
       if updatePreview then updatePreview() end
+    elseif ev and ev.who == "Live" then
+      if runLive then runLive() end
     elseif ev and ev.who == "Poll" then
       if poll then poll() end
     elseif not ev or not ev.who or ev.who == "Work" then
@@ -297,10 +321,6 @@ function M.run(resolve, fu)
     for _, v in ipairs(items) do combo:AddItem(labels and labels[v] or v) end
   end
 
-  fillCombo(itm.Timing, TIMINGS, TIMING_LABELS)
-  itm.Timing.CurrentIndex = indexOf(TIMINGS, settings.timing) - 1
-  fillCombo(itm.Language, LANGUAGES)
-  itm.Language.CurrentIndex = indexOf(LANGUAGES, settings.language) - 1
   for _, f in ipairs(FIELDS) do
     if f[3] == "choice" then
       local labels = f[2] == "Mode" and presets.MODE_LABELS or (f[2] == "InStyle" or f[2] == "OutStyle") and presets.STYLE_LABELS or nil
@@ -382,6 +402,7 @@ function M.run(resolve, fu)
 
   local loading = false
   local setSwatchLater
+  local putText
 
   local function showCustom(p)
     local c = p.animation.custom
@@ -450,24 +471,7 @@ function M.run(resolve, fu)
     presetToForm(current)
   end
 
-  local function toolsFromForm()
-    return { whisper = itm.WhisperPath.Text, ffmpeg = itm.FfmpegPath.Text, model = itm.ModelPath.Text }
-  end
-
-  local function detectTools(overrides)
-    local tools = whisper.locate(overrides)
-    itm.WhisperPath.Text = tools.whisper or ""
-    itm.FfmpegPath.Text = tools.ffmpeg or ""
-    itm.ModelPath.Text = tools.model or ""
-    itm.ToolsInfo.Text = whisper.ready(tools) and (tools.vad and "Ready: accurate timing is available." or "Ready, but chaptr's voice detection model (ggml-silero-v5.1.2.bin) is missing, so words after pauses can be timed early. Download it in chaptr.")
-      or "Not found: install chaptr and download a speech model in it, or fill in the paths. Estimated timing still works."
-    return tools
-  end
-
   local function persist()
-    settings.tools = toolsFromForm()
-    settings.language = LANGUAGES[itm.Language.CurrentIndex + 1]
-    settings.timing = TIMINGS[itm.Timing.CurrentIndex + 1]
     settings.preset = current and current.name or settings.preset
     saveSettings(settings)
   end
@@ -482,7 +486,7 @@ function M.run(resolve, fu)
     for line in (itm.Editor.PlainText .. "\n"):gmatch("([^\n]*)\n") do
       if line:match("%S") then lines = lines + 1 end
     end
-    itm.EditorInfo.Text = string.format("%d captions, %s timing%s", lines, state.accurate and "whisper" or "estimated",
+    itm.EditorInfo.Text = string.format("%d captions%s", lines,
       playheadCaption and string.format(", at %d", playheadCaption) or "")
     itm.EditorInfo.ToolTip = string.format("%d words. The highlighted line is the caption under the playhead.", #state.words)
   end
@@ -491,7 +495,7 @@ function M.run(resolve, fu)
     if not state then return end
     local tl = timeline()
     formToPreset(current)
-    itm.Editor.PlainText = pipeline.regroup(state, rapi.fps(tl), current)
+    putText(pipeline.regroup(state, rapi.fps(tl), current))
     -- remembered so a later layout change can tell whether the list was
     -- hand-edited since
     state.split = itm.Editor.PlainText
@@ -785,13 +789,20 @@ function M.run(resolve, fu)
     return lines
   end
 
-  local function setEditorText(newText)
+  -- The lines as last set here (what the editor's links number) and the
+  -- list the timeline matches (what the next live edit is worked out from).
+  local anchored, lastPushed = {}, ""
+
+  function putText(newText)
     settingText = true
-    itm.Editor.PlainText = newText
+    anchored = splitAll(newText)
+    itm.Editor.HTML = anchoredHtml(anchored)
     settingText = false
+    lastPushed = newText
     previewCache = {}
     selectedLine = nil
   end
+  local setEditorText = putText
 
   -- line number of the k-th caption (blank lines don't make captions)
   local function lineOfCaption(lines, k)
@@ -975,6 +986,236 @@ function M.run(resolve, fu)
     if ok then timelineChanged(tl, res) end
   end
 
+  local function plural(n, word) return string.format("%d %s%s", n, word, n == 1 and "" or "s") end
+
+  local tooBigText
+  function runLive()
+    if not state or settingText then return end
+    local now = itm.Editor.PlainText
+    if now == lastPushed or now == tooBigText then return end
+    if pending then return liveTimer:Start() end
+    local project, tl = rapi.context(resolve)
+    if not tl then return end
+    formToPreset(current)
+    local ok, r, err = pcall(pipeline.liveEdit, project, tl, state, lastPushed, now, current)
+    if not ok or not r then return status("Could not update the timeline: " .. tostring(ok and err or r)) end
+    if r.tooBig then
+      tooBigText = now
+      return status(string.format("%d captions changed at once, so the timeline was left as it was. Click Apply to track to update it.", r.tooBig))
+    end
+    lastPushed = now
+    previewCache = {}
+    saveSession(tl)
+    local parts = {}
+    if r.retexted > 0 then parts[#parts + 1] = plural(r.retexted, "caption") .. " updated" end
+    if r.added > 0 or r.removed > 0 then
+      parts[#parts + 1] = string.format("%s replaced by %d", plural(r.removed, "clip"), r.added)
+    end
+    if r.failed > 0 then parts[#parts + 1] = plural(r.failed, "caption") .. " could not be styled" end
+    if #parts > 0 then
+      status("On the timeline: " .. table.concat(parts, ", ") .. ".")
+    elseif r.untouched > 0 then
+      status("That line has no clip on the timeline yet; Generate or Apply to track places it.")
+    end
+  end
+
+  -- Right-click menu: a popup window of buttons. Hidden buttons still take
+  -- room in a Resolve window, so there is one window per number of entries.
+  local menus, menuActions = {}, {}
+  local function menuWith(n)
+    if menus[n] then return menus[n] end
+    local rows = { ui:Label({ ID = "MenuTitle", Text = "", Weight = 0,
+      StyleSheet = "QLabel { color: #9A9A9A; padding: 4px 10px 6px 10px; }" }) }
+    for i = 1, n do
+      rows[#rows + 1] = ui:Button({ ID = "MenuItem" .. i, Text = "", Flat = true, Weight = 0,
+        StyleSheet = "QPushButton { text-align: left; padding: 5px 10px; border: none; color: #E0E0E0; }"
+          .. " QPushButton:hover { background-color: #3A5A8C; }" })
+    end
+    local id = "CaptionsMenu" .. n
+    local w = disp:AddWindow({ ID = id, WindowFlags = { Popup = true }, Geometry = { 0, 0, 280, 40 + n * 30 },
+      Events = { MousePress = true, KeyPress = true },
+      StyleSheet = "QWidget { background-color: #262626; }" }, ui:VGroup({ Spacing = 0, Weight = 0 }, rows))
+    -- While it's open the popup gets every click, also those outside it, but
+    -- doesn't close on them by itself. A right-click on another line opens
+    -- the menu there.
+    w.On[id].MousePress = function(ev)
+      local size = w:Size()
+      local x, y = ev.Pos[1], ev.Pos[2]
+      if x >= 0 and y >= 0 and x < size[1] and y < size[2] then return end
+      w:Hide()
+      if ev.Button == "RightButton" then win.On.DavinciCaptions.MousePress(ev) end
+    end
+    w.On[id].KeyPress = function(ev)
+      if ev.Key == 16777216 then w:Hide() end
+    end
+    for i = 1, n do
+      w.On["MenuItem" .. i].Clicked = function()
+        w:Hide()
+        local fn = menuActions[i]
+        if fn then fn() end
+      end
+    end
+    menus[n] = { win = w, items = w:GetItems() }
+    return menus[n]
+  end
+  -- made up front: a window made while an event is handled shows up empty
+  for n = 1, MENU_SLOTS do menuWith(n) end
+
+  -- The line a link names, in the list as it is now: lines typed since the
+  -- links were made shift the ones below them.
+  local function currentLine(lines, old)
+    local a, bo, bn = pipeline.changedRegion(anchored, lines)
+    if old < a then return old end
+    if old > bo then return old + (bn - bo) end
+    if bn >= a then return math.min(old, bn) end
+  end
+
+  -- The TextEdit can't report its selection, so it is copied and read off
+  -- the clipboard, and the user's clipboard put back.
+  local function selectedText()
+    local saved = bmd.getclipboard()
+    bmd.setclipboard("")
+    itm.Editor:Copy()
+    local sel = bmd.getclipboard() or ""
+    bmd.setclipboard(saved or "")
+    sel = sel:gsub("\226\128\168", "\n"):gsub("\226\128\169", "\n"):gsub("\194\160", " ")
+    return sel ~= "" and sel or nil
+  end
+
+  -- Lines covered by the copy of `sel` that includes line `around`, if any.
+  local function selectedLines(lines, sel, around)
+    local all = table.concat(lines, "\n")
+    local span = select(2, sel:gsub("\n", ""))
+    local pos, first, last = 1, 1, 1
+    while true do
+      local a = all:find(sel, pos, true)
+      if not a then return nil end
+      first = first + select(2, all:sub(last, a - 1):gsub("\n", ""))
+      last = a
+      -- a selection running onto the start of the next line doesn't take it
+      local a2 = first + #sel:match("^\n*")
+      local b2 = first + span - #sel:match("\n*$")
+      if b2 >= a2 and around >= a2 and around <= b2 then return a2, b2 end
+      pos = a + 1
+    end
+  end
+
+  local function shorten(s, n)
+    s = text.trim(s)
+    return #s > n and (s:sub(1, n - 3) .. "...") or s
+  end
+
+  -- The clips of captions `ks`; a single caption whose clip is one of
+  -- several selected on the timeline brings the others along.
+  local function clipsOf(tl, ks)
+    runLive()
+    formToPreset(current)
+    local index = pipeline.clipIndex(tl, state, itm.Editor.PlainText, current)
+    local out = {}
+    for _, k in ipairs(ks) do
+      if index[k] then out[#out + 1] = index[k] end
+    end
+    if #ks == 1 and out[1] then
+      local selected = {}
+      for _, it in ipairs(tl:GetSelectedClips() or {}) do selected[it:GetUniqueId()] = true end
+      if selected[out[1].id] then
+        local more = {}
+        for _, y in pairs(index) do
+          if selected[y.id] then more[#more + 1] = y end
+        end
+        if #more > 1 then out = more end
+      end
+    end
+    return out
+  end
+
+  local function moveTo(ks, toTrack)
+    later("Moving " .. plural(#ks, "caption") .. "...", function()
+      local project, tl = rapi.context(resolve)
+      local clips = clipsOf(tl, ks)
+      if #clips == 0 then
+        return status(#ks == 1 and "That caption has no clip on the timeline yet; Generate or Apply to track places it."
+          or "None of those captions have a clip on the timeline yet.")
+      end
+      local moving = {}
+      for _, x in ipairs(clips) do
+        if x.track ~= toTrack then moving[#moving + 1] = x end
+      end
+      if #moving == 0 then return status(string.format("Already on V%d.", toTrack)) end
+      local moved, track, problems = pipeline.moveClips(project, tl, state, moving, toTrack)
+      if not moved then return status("Error: " .. tostring(track)) end
+      saveSession(tl)
+      refreshTracks()
+      local msg = string.format("Moved %s to V%d: %s.", plural(moved, "caption"), track, tl:GetTrackName("video", track) or "")
+      if #problems > 0 then msg = msg .. string.format(" %d not moved: %s.", #problems, problems[1]) end
+      if #clips < #ks then msg = msg .. string.format(" %d had no clip on the timeline.", #ks - #clips) end
+      status(msg)
+    end)
+  end
+
+  local function goTo(k)
+    local _, tl = rapi.context(resolve)
+    formToPreset(current)
+    for _, c in ipairs(previewCaptions(tl) or {}) do
+      if c.line == k then return preview.seek(tl, c.s) end
+    end
+  end
+
+  -- Nothing here asks the timeline about clips: that waits until an entry
+  -- is picked, so the menu opens straight away on long timelines.
+  local function openMenu(old, at)
+    local lines = editorLines()
+    local i = currentLine(lines, old)
+    if not i or #text.words(lines[i] or "") == 0 then return end
+    local first, last = i, i
+    local sel = selectedText()
+    if sel then
+      local a, b = selectedLines(lines, sel, i)
+      if a then first, last = a, b end
+    end
+    local ks, lineOf = {}, pipeline.captionLines(lines)
+    for k, line in ipairs(lineOf) do
+      if line >= first and line <= last then ks[#ks + 1] = k end
+    end
+    if #ks == 0 then return end
+    local _, tl = rapi.context(resolve)
+    if not tl then return end
+    local entries = {}
+    if #ks == 1 then
+      entries[#entries + 1] = { "Go to on the timeline", function() goTo(ks[1]) end }
+    end
+    for t = 1, tl:GetTrackCount("video") do
+      local name = tl:GetTrackName("video", t) or ""
+      if name ~= preview.TRACK_NAME and #entries < MENU_SLOTS - 1 then
+        entries[#entries + 1] = { string.format("Move to V%d: %s", t, name), function() moveTo(ks, t) end }
+      end
+    end
+    entries[#entries + 1] = { "Move to a new track", function() moveTo(ks, nil) end }
+    local menu = menuWith(#entries)
+    menu.items.MenuTitle.Text = escapeHtml(#ks > 1 and string.format("Captions %d to %d (%d)", ks[1], ks[#ks], #ks)
+      or string.format("%d: %s", ks[1], shorten(lines[lineOf[ks[1]]], 40)))
+    menuActions = {}
+    for n, e in ipairs(entries) do
+      menu.items["MenuItem" .. n].Text = e[1]
+      menuActions[n] = e[2]
+    end
+    menu.win:Move({ at[1], at[2] })
+    menu.win:Show()
+    menu.win:Raise()
+  end
+
+  function win.On.DavinciCaptions.MousePress(ev)
+    if ev.Button ~= "RightButton" or itm.Tabs.CurrentIndex ~= 0 or not state then return end
+    local origin, size = itm.Editor:MapToGlobal({ 0, 0 }), itm.Editor:Size()
+    local x, y = ev.GlobalPos[1] - origin[1], ev.GlobalPos[2] - origin[2]
+    if x < 0 or y < 0 or x >= size[1] or y >= size[2] then return end
+    -- start of the line, so a click past its end still finds it
+    local old = tonumber((itm.Editor:AnchorAt({ 8, y }) or ""):match("^L(%d+)$"))
+    if not old then return end
+    local ok, err = pcall(openMenu, old, ev.GlobalPos)
+    if not ok then status("Error: " .. tostring(err)) end
+  end
+
   local lastShapeCheck = 0
   function poll()
     if settingText or pending then return end
@@ -988,6 +1229,9 @@ function M.run(resolve, fu)
     end
     if not state then return end
     local typing = os.time() - lastTyped < 2
+    -- edits not yet on the timeline go first, so the list isn't rewritten
+    -- from the timeline under them
+    if not typing and itm.Editor.PlainText ~= lastPushed then runLive() end
     local frame = preview.playhead(tl)
     if not typing and state.clips and next(state.clips) then
       local ok, res = pcall(pipeline.reconcile, tl, state, frame, 8)
@@ -1082,7 +1326,7 @@ function M.run(resolve, fu)
   end
 
   function win.On.Load.Clicked()
-    local project, tl = rapi.context(resolve)
+    local _, tl = rapi.context(resolve)
     if not tl then return status("Open a timeline first.") end
     local wanted = itm.SubTrack.CurrentIndex + 1
     refreshTracks()
@@ -1104,27 +1348,11 @@ function M.run(resolve, fu)
         return status("That subtitle track is empty.")
       end
       local saved = session.load(tl, sub, state.segments)
-      local function finish(msg)
-        -- a re-run of whisper on a session the user already edited only
-        -- changes timing; the lines stay as they were
-        if saved and saved.editor then
-          itm.Editor.PlainText = saved.editor
-          state.split = saved.split
-          editorInfo()
-        else
-          regroup()
-        end
-        session.save(tl, sub, state, itm.Editor.PlainText)
-        itm.Tabs.CurrentIndex = 0
-        status(msg)
-      end
-      local range = pipeline.range(tl)
       if saved then
         local subtitles = #state.segments
         local fresh = state.words
         local filled
         state.words, filled = pipeline.mergeWords(state.words, saved.words)
-        state.accurate, state.ranges = saved.accurate, saved.ranges
         state.pins, state.clips, state.tombstones = saved.pins, saved.clips, saved.tombstones
         -- the saved session had lost most of the subtitles (an older version
         -- replaced them with the timeline's clips): start the list over from
@@ -1163,36 +1391,18 @@ function M.run(resolve, fu)
           return status(string.format("The saved captions were missing %d of the %d subtitles, so the list was rebuilt from Resolve's subtitles (your own captions are kept). Apply to track places what's missing.", filled, subtitles))
         end
       end
-      -- same subtitles as last time, and whisper (if wanted) already covers
-      -- this In/Out: reuse the words and the edited lines
-      if saved and (settings.timing ~= "accurate" or pipeline.covered(state, range)) then
-        if saved.editor then
-          itm.Editor.PlainText = saved.editor
-          state.split = saved.split
-        else
-          regroup()
-        end
-        editorInfo()
-        itm.Tabs.CurrentIndex = 0
-        return status("Subtitles unchanged since last time, so your captions and " ..
-          (saved.accurate and "whisper timing" or "timing") .. " were restored. Use Re-split captions to start over.")
-      end
-      if settings.timing == "accurate" then
-        local tools = whisper.locate(toolsFromForm())
-        if not whisper.ready(tools) then
-          return finish("Loaded with estimated timing: whisper was not found (see the Setup tab).")
-        end
-        local fps = rapi.fps(tl)
-        local what = range.whole and "the whole timeline" or string.format("In to Out (%s to %s)",
-          pipeline.timecode(range.s - tl:GetStartFrame(), fps), pipeline.timecode(range.e - tl:GetStartFrame(), fps))
-        later("Rendering audio and running whisper on " .. what .. ". Resolve will be busy for a bit...", function()
-          local ok, msg = pipeline.accurate(resolve, project, tl, state, tools, settings.language, range)
-          resolve:OpenPage("edit")
-          finish(ok and msg or ("Whisper failed, using estimated timing: " .. tostring(msg)))
-        end)
+      -- same subtitles as last time: reuse the words and the edited lines
+      if saved and saved.editor then
+        putText(saved.editor)
+        state.split = saved.split
       else
-        finish(string.format("Loaded %d subtitles with estimated timing.", #state.segments))
+        regroup()
       end
+      session.save(tl, sub, state, itm.Editor.PlainText)
+      editorInfo()
+      itm.Tabs.CurrentIndex = 0
+      status(saved and "Subtitles unchanged since last time, so your captions were restored. Use Re-split captions to start over."
+        or string.format("Loaded %d subtitles.", #state.segments))
     end)
   end
 
@@ -1224,7 +1434,7 @@ function M.run(resolve, fu)
 
   function win.On.ResolveLines.Clicked()
     if not state then return status("Load subtitles first.") end
-    itm.Editor.PlainText = chunk.toEditorText(state.words, chunk.bySubtitle(state.words))
+    putText(chunk.toEditorText(state.words, chunk.bySubtitle(state.words)))
     state.split = nil
     state.tombstones = nil
     editorInfo()
@@ -1236,6 +1446,7 @@ function M.run(resolve, fu)
   function win.On.Editor.TextChanged()
     if settingText then return end
     lastTyped = os.time()
+    if state then liveTimer:Start() end
     editorInfo()
     if itm.LivePreview.Checked then schedulePreview() end
   end
@@ -1252,6 +1463,7 @@ function M.run(resolve, fu)
       catchUp(tl)
       local track, failed, n = pipeline.generate(resolve, project, tl, state, itm.Editor.PlainText, current)
       if not track then return status("Error: " .. tostring(failed)) end
+      lastPushed = itm.Editor.PlainText
       saveSession(tl)
       refreshTracks(track)
       status(string.format("Placed %d captions on V%d.%s", n, track, failed > 0 and string.format(" %d could not be styled.", failed) or ""))
@@ -1269,6 +1481,8 @@ function M.run(resolve, fu)
     local track = selectedTrack()
     if not tl or not track then return end
     local colour = itm.TrackColour.CurrentText
+    -- the change event for a colour shown by showTrackColour arrives late
+    if colour == (rapi.trackColour(tl, track) or "None") then return end
     rapi.colourTrack(tl, track, colour ~= "None" and colour or nil)
     status(colour ~= "None" and string.format("Clips on V%d are now %s.", track, colour) or string.format("Cleared the clip colour on V%d.", track))
   end
@@ -1281,12 +1495,19 @@ function M.run(resolve, fu)
     formToPreset(current)
     persist()
     later("Restyling the selected captions...", function()
-      local done, skipped = pipeline.applySelected(items, current)
-      status(string.format("Restyled %d selected caption%s with \"%s\", text and timing kept.%s", done, done == 1 and "" or "s", current.name,
+      catchUp(tl)
+      local r = pipeline.applySelected(tl, state, state and itm.Editor.PlainText, items, current)
+      local done, skipped = r.done, r.skipped
+      if r.editor and r.editor ~= itm.Editor.PlainText then setEditorText(r.editor) end
+      status(string.format("Restyled %d selected caption%s with \"%s\", timing kept.%s%s", done, done == 1 and "" or "s", current.name,
+        r.updated > 0 and string.format(" %d took their edited text from the list.", r.updated) or "",
         skipped > 0 and string.format(" %d selected clip%s had no Text+ and %s skipped.", skipped, skipped == 1 and "" or "s", skipped == 1 and "was" or "were") or ""))
       if state then
+        previewCache = {}
         local ok, res = pcall(pipeline.reconcile, tl, state)
         if ok then timelineChanged(tl, res) end
+        saveSession(tl)
+        editorInfo()
       end
     end)
   end
@@ -1312,6 +1533,7 @@ function M.run(resolve, fu)
       local r, err = pipeline.update(resolve, project, tl, track, state, itm.Editor.PlainText, current)
       if not r then return status("Error: " .. tostring(err)) end
       if r.editor and r.editor ~= itm.Editor.PlainText then setEditorText(r.editor) end
+      lastPushed = itm.Editor.PlainText
       saveSession(tl)
       editorInfo()
       local parts = { string.format("Updated V%d: %d restyled", track, r.restyled) }
@@ -1435,17 +1657,11 @@ function M.run(resolve, fu)
     status("Deleted preset \"" .. name .. "\".")
   end
 
-  function win.On.Detect.Clicked()
-    detectTools({})
-    persist()
-  end
-
-  function win.On.Timing.CurrentIndexChanged()
-    if not loading then persist() end
-  end
-
   function win.On.DavinciCaptions.Close()
     pollTimer:Stop()
+    liveTimer:Stop()
+    runLive()
+    for _, m in pairs(menus) do m.win:Hide() end
     colourWin:Hide()
     removeFields()
     persist()
@@ -1466,17 +1682,15 @@ function M.run(resolve, fu)
     state = fresh
     state.track = sub
     state.words = saved.words or state.words
-    state.accurate, state.ranges = saved.accurate, saved.ranges
     state.pins, state.clips, state.tombstones = saved.pins, saved.clips, saved.tombstones
     state.split = saved.split
-    itm.Editor.PlainText = saved.editor or pipeline.regroup(state, rapi.fps(tl), current)
+    putText(saved.editor or pipeline.regroup(state, rapi.fps(tl), current))
     editorInfo()
     status("Restored your captions from last time on this timeline.")
     catchUp(tl)
   end
 
   refreshTracks()
-  detectTools(settings.tools)
   selectPreset(settings.preset)
   itm.Pages.CurrentIndex = 0
   local restored, err = pcall(restore)

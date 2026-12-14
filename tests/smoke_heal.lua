@@ -30,8 +30,6 @@ local ok, err = pcall(function()
     win.On[id][event]({})
     for _ = 1, 3 do ui.runPending() end
   end
-  itm.Timing.CurrentIndex = 1
-  fire("Timing", "CurrentIndexChanged")
   fire("Load", "Clicked")
   local full = #lines(itm.Editor.PlainText)
   print("load:", full, "lines")
@@ -55,8 +53,6 @@ local ok, err = pcall(function()
   win, itm = ui.run(resolve, fu)
   for _ = 1, 3 do ui.runPending() end
   print("reopened:", #lines(itm.Editor.PlainText), "lines")
-  itm.Timing.CurrentIndex = 1
-  fire("Timing", "CurrentIndexChanged")
   fire("Load", "Clicked")
   local now = lines(itm.Editor.PlainText)
   local keptOwn = 0

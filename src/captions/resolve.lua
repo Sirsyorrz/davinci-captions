@@ -82,7 +82,8 @@ function M.ensureTemplate(project, drbPath)
   return nil, "The caption template bin imported but has no Text+ in it"
 end
 
--- Resolve refuses to render anywhere outside its media storage locations.
+-- Resolve refuses to render anywhere outside its media storage locations
+-- (used by tests/gallery.lua to render stills).
 function M.renderDir(resolve)
   local volumes = resolve:GetMediaStorage():GetMountedVolumeList() or {}
   for _, v in ipairs(volumes) do
@@ -96,10 +97,6 @@ function M.renderDir(resolve)
   end
 end
 
-local RESTORE_PRESET = "davinci-captions-restore"
-
--- Renders the timeline's audio and returns the file path. The user's render
--- settings are stashed in a temporary preset and put back afterwards.
 -- The timeline's In/Out as absolute frames { s, e } (e exclusive), or nil.
 -- GetMarkInOut counts from the timeline start; render settings don't.
 function M.markRange(timeline)
@@ -110,8 +107,7 @@ function M.markRange(timeline)
   return { s = base + m["in"], e = base + m.out + 1 }
 end
 
--- Rendering (In/Out is also the Deliver page's render range) and
--- AppendToTimeline both wipe the user's marks; this puts them back.
+-- AppendToTimeline wipes the user's In/Out marks; this puts them back.
 function M.saveMarks(timeline)
   local marks = timeline:GetMarkInOut() or {}
   return function()
@@ -121,90 +117,6 @@ function M.saveMarks(timeline)
       if m and m["in"] and m.out then timeline:SetMarkInOut(m["in"], m.out, kind) end
     end
   end
-end
-
-function M.renderAudio(resolve, project, dir, range, onTick)
-  local restoreMarks = M.saveMarks(project:GetCurrentTimeline())
-  local page = resolve:GetCurrentPage()
-  local name = "captions-audio"
-  local path = util.join(dir, name .. ".mov")
-  os.remove(path)
-  project:DeleteRenderPreset(RESTORE_PRESET)
-  local saved = project:SaveAsNewRenderPreset(RESTORE_PRESET)
-  -- loading the preset back doesn't restore the format and codec
-  local before = project:GetCurrentRenderFormatAndCodec() or {}
-  local ok, result, failure = pcall(function()
-    project:SetRenderSettings({
-      SelectAllFrames = range == nil,
-      MarkIn = range and range.s or nil,
-      MarkOut = range and (range.e - 1) or nil,
-      TargetDir = dir,
-      CustomName = name,
-      ExportVideo = false,
-      ExportAudio = true,
-      AudioCodec = "lpcm",
-      AudioBitDepth = 16,
-    })
-    local status, tried = M.render(resolve, project, onTick)
-    if not status then return nil, "Resolve would not queue the audio render (" .. tried .. ")" end
-    if status.JobStatus ~= "Complete" or not util.exists(path) then
-      return nil, "Audio render failed: " .. tostring(status.Error or status.JobStatus) .. " (tried " .. tried .. ")"
-    end
-    return path
-  end)
-  if saved then
-    project:LoadRenderPreset(RESTORE_PRESET)
-    project:DeleteRenderPreset(RESTORE_PRESET)
-  end
-  if before.format and before.codec then project:SetCurrentRenderFormatAndCodec(before.format, before.codec) end
-  -- marks set while the Deliver page is open don't stick
-  resolve:OpenPage(page ~= "deliver" and page or "edit")
-  restoreMarks()
-  if not ok then return nil, tostring(result) end
-  return result, failure
-end
-
--- Audio-only QuickTime; the video codec only has to be one this Resolve
--- can encode (ProRes isn't on every Windows install). Wave can't be picked
--- from scripts.
-local AUDIO_CODECS = { "ProRes422LT", "DNxHRSQ", "MPEG4", "ProRes422LT" }
-
--- The first render after Resolve starts (and sometimes after a format
--- change) never leaves "Ready": StartRendering returns but nothing runs, and
--- starting the same job again doesn't help. A fresh job does, so each try
--- is a new job, with the next codec in case this one can't be encoded.
-function M.render(resolve, project, onTick)
-  local DONE = { Complete = true, Failed = true, Cancelled = true }
-  resolve:OpenPage("deliver")
-  local status
-  local tried = {}
-  for _, codec in ipairs(AUDIO_CODECS) do
-    if project:SetCurrentRenderFormatAndCodec("mov", codec) then
-      tried[#tried + 1] = codec
-    else
-      tried[#tried + 1] = codec .. " unavailable"
-    end
-    local job = project:AddRenderJob()
-    if not job or job == "" then return nil, table.concat(tried, ", ") end
-    project:StartRendering({ job }, false)
-    local idle = 0
-    while true do
-      status = project:GetRenderJobStatus(job) or {}
-      if DONE[status.JobStatus] then break end
-      if onTick then onTick(status) end
-      if status.JobStatus == "Ready" and not project:IsRenderingInProgress() then
-        idle = idle + 1
-        if idle >= 40 then break end
-      else
-        idle = 0
-      end
-      bmd.wait(0.25)
-    end
-    project:DeleteRenderJob(job)
-    tried[#tried] = tried[#tried] .. ": " .. tostring(status.JobStatus)
-    if status.JobStatus == "Complete" then return status, table.concat(tried, ", ") end
-  end
-  return status, table.concat(tried, ", ")
 end
 
 -- Everything a caption clip needs: frame range, displayed text, word times.
@@ -258,6 +170,8 @@ function M.styleItem(item, c, preset, baseCompPath)
   for k, w in ipairs(c.words) do wordTimes[k] = w.s - c.s end
   style.animate(comp, tool, { display = c.display, wordTimes = wordTimes }, preset.animation, preset.look, dur, origin)
   data.anim = util.copy(preset.animation)
+  data.preset = { name = preset.name, look = util.copy(preset.look), layout = util.copy(preset.layout),
+    animation = util.copy(preset.animation), captured = preset.captured, refFrames = preset.refFrames }
   data.start, data.dur, data.origin = item:GetStart(), dur, origin
   comp:SetData(style.DATA_KEY, data)
   return true
@@ -402,6 +316,58 @@ function M.restyleItem(item, preset, baseCompPath)
   local display = style.displayText(flat, preset.look)
   c.display = chunk.lineBreak(display, preset.layout.maxCharsPerLine, preset.layout.maxLines)
   return M.styleItem(item, c, preset, baseCompPath)
+end
+
+-- The preset a caption clip was last styled with, so editing its words
+-- doesn't change its look to whatever the panel shows now. `fallback` for
+-- clips styled before this was stored, or whose captured preset is gone.
+function M.clipPreset(item, fallback)
+  local comp = item:GetFusionCompCount() > 0 and item:GetFusionCompByIndex(1)
+  local data = comp and comp:GetData(style.DATA_KEY)
+  local p = type(data) == "table" and data.preset
+  if type(p) ~= "table" or type(p.look) ~= "table" or type(p.layout) ~= "table" or type(p.animation) ~= "table" then return fallback end
+  if p.captured and not util.exists(presets.compPath(p)) then return fallback end
+  return p
+end
+
+-- Resolve can't move a clip to another track from a script, so the clip is
+-- remade there: a fresh Text+ at the same frames with the old one's comp
+-- (look, keyframes, text and tags) imported, then the old one deleted.
+function M.moveItem(project, timeline, template, item, toTrack)
+  local s, e = item:GetStart(), item:GetEnd()
+  for _, it in ipairs(timeline:GetItemListInTrack("video", toTrack) or {}) do
+    if it:GetStart() < e and it:GetEnd() > s then
+      return nil, string.format("V%d already has a clip at that time", toTrack)
+    end
+  end
+  util.mkdir(util.dataDir())
+  local tmp = util.join(util.dataDir(), "move.comp")
+  if not item:ExportFusionComp(tmp, 1) then return nil, "could not export the clip's Fusion comp" end
+  local colour = M.trackColour(timeline, toTrack) or M.freeColour(timeline, toTrack)
+  local ratio = (tonumber(template:GetClipProperty("FPS")) or M.fps(timeline)) / M.fps(timeline)
+  local restoreMarks = M.saveMarks(timeline)
+  local playhead = timeline:GetCurrentTimecode()
+  local placed = project:GetMediaPool():AppendToTimeline({ {
+    mediaPoolItem = template, startFrame = 0, endFrame = M.sourceLength(e - s, e - s, ratio),
+    trackIndex = toTrack, recordFrame = s,
+  } }) or {}
+  restoreMarks()
+  if playhead then timeline:SetCurrentTimecode(playhead) end
+  local new = placed[1]
+  if not new then
+    os.remove(tmp)
+    return nil, "Resolve did not place the clip. Is the track locked?"
+  end
+  local comp = new:ImportFusionComp(tmp)
+  os.remove(tmp)
+  if not comp then
+    timeline:DeleteClips({ new }, false)
+    return nil, "could not copy the clip's Fusion comp"
+  end
+  new:SetClipColor(colour)
+  timeline:DeleteClips({ item }, false)
+  if new:GetDuration() ~= e - s then M.refitItem(new) end
+  return new
 end
 
 function M.restyle(timeline, track, preset, baseCompPath, onProgress)

@@ -55,8 +55,6 @@ local ok, err = pcall(function()
   for _ = 1, 20 do bmd.wait(0.25) tl:ClearMarkInOut() if not rapi.markRange(tl) then break end end
   local before = snapshot()
   print("track", track, "clips", #before, "| pov track V" .. pov)
-  itm.Timing.CurrentIndex = 1
-  fire("Timing", "CurrentIndexChanged")
   fire("Load", "Clicked")
   for i = 0, itm.RestyleTrack:Count() - 1 do
     itm.RestyleTrack.CurrentIndex = i

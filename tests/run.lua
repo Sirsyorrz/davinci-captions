@@ -28,15 +28,6 @@ do
 end
 
 do
-  local csv = 'start,end,text\n0,0,""\n0,2000," *laughs*"\n1000,1000," This"\n1000,1000," is"\n1000,2000," it"\n2500,3000," Okay, ""fine"""\n'
-  local w = timing.parseWhisperCsv(csv, FPS, 100)
-  check("csv drops tags and blanks", #w == 4, #w)
-  check("csv offset", math.abs(w[1].s - 130) < 1e-6, w[1].s)
-  check("zero-length repaired", w[1].e > w[1].s and w[2].e > w[2].s and math.abs(w[3].e - 160) < 1e-6)
-  check("csv quotes", w[4].text == 'Okay, "fine"', w[4].text)
-end
-
-do
   local a = { { text = "so" }, { text = "I" }, { text = "transcribed" }, { text = "this" }, { text = "video" } }
   local b = { { text = "So," }, { text = "um" }, { text = "I" }, { text = "transcribe" }, { text = "this" }, { text = "vid" } }
   local map = timing.align(a, b)
@@ -45,8 +36,6 @@ do
   check("align no false match", map[5] == nil)
 end
 
--- Resolve's own subtitles break on a character count, not on meaning. Rebuild
--- that situation from real whisper output and check the regrouping.
 local function readFile(p)
   local f = io.open(p, "r")
   if not f then return nil end
@@ -68,38 +57,14 @@ local function parseSrt(srt)
 end
 
 -- Resolve's own subtitles break on a character count, not on meaning; the
--- fixture SRT reproduces that with whisper -ml 42. words.csv is whisper's
--- per-word output for the same audio, which has no punctuation.
-local csv, srt = readFile("tests/fixtures/words.csv"), readFile("tests/fixtures/subs.srt")
-if csv and srt then
-  local timed = timing.parseWhisperCsv(csv, FPS, 0)
+-- fixture SRT reproduces that. Check the regrouping.
+local srt = readFile("tests/fixtures/subs.srt")
+if srt then
   local segments = parseSrt(srt)
 
-  local est = timing.estimate(segments)
-  local retimed = timing.retime(est, timed, FPS, segments)
-  local matched, drift = 0, 0
-  for _, w in ipairs(retimed) do
-    if w.matched then matched = matched + 1 end
-  end
-  for i, w in ipairs(retimed) do
-    drift = math.max(drift, math.abs(w.s - est[i].s))
-  end
-  check("retime matches nearly all", matched >= #est * 0.9, matched .. "/" .. #est)
-
-  local outside = 0
-  for _, w in ipairs(retimed) do
-    local seg = segments[w.seg]
-    if w.matched and (w.s < seg.s - 0.25 * FPS - 1e-6 or w.e > seg.e + 0.25 * FPS + 1e-6) then outside = outside + 1 end
-  end
-  check("whisper words stay inside their subtitle", outside == 0, outside)
-  check("retime keeps resolve text", retimed[1].text == est[1].text)
-  check("retime stays near segment", drift < 5 * FPS, drift / FPS)
-  for i = 2, #retimed do
-    if retimed[i].s < retimed[i - 1].s then check("retime monotonic", false, i) break end
-  end
-
-  local caps = chunk.segment(retimed, FPS, {})
-  local placed = chunk.place(retimed, caps, FPS, {})
+  local words = timing.estimate(segments)
+  local caps = chunk.segment(words, FPS, {})
+  local placed = chunk.place(words, caps, FPS, {})
   local weakEnds = 0
   for i, c in ipairs(placed) do
     local ws = text.words(c.text)
@@ -118,14 +83,14 @@ if csv and srt then
   end
 
 
-  local editor = chunk.toEditorText(retimed, caps)
+  local editor = chunk.toEditorText(words, caps)
   local edited = editor:gsub("\n", " ", 1):gsub("terabyte", "petabyte")
-  local words2, caps2 = chunk.fromEditorText(edited, retimed)
+  local words2, caps2 = chunk.fromEditorText(edited, words)
   check("edit merges first two captions", #caps2 == #caps - 1, #caps2 .. " vs " .. #caps)
   local changed
   for _, w in ipairs(words2) do if w.text == "petabyte" then changed = w end end
   check("edited word gets a time", changed and changed.s and changed.e >= changed.s)
-  check("unchanged word keeps time", words2[#words2].s == retimed[#retimed].s)
+  check("unchanged word keeps time", words2[#words2].s == words[#words].s)
 
   if os.getenv("SHOW") then
     print(("-"):rep(60) .. " resolve-style")
@@ -164,8 +129,8 @@ do
   segs[2].text = "General Kenobi."
   check("signature stable", session.signature(segs) == sig)
   local words = { { text = "Hello", s = 0.5, e = 10.25, seg = 1, matched = true }, { text = "there.", s = 10.25, e = 30, seg = 1 } }
-  local back = util.deserialize(util.serialize({ words = words, editor = "Hello there.\nGeneral", accurate = true }))
-  check("session round trip", back and back.words[1].e == 10.25 and back.words[2].text == "there." and back.editor:find("\n") and back.accurate == true)
+  local back = util.deserialize(util.serialize({ words = words, editor = "Hello there.\nGeneral" }))
+  check("session round trip", back and back.words[1].e == 10.25 and back.words[2].text == "there." and back.editor:find("\n"))
 end
 
 do
@@ -183,22 +148,6 @@ do
     end
   end
   check("placed length within 4 frames, never longer", worst <= 4, worst)
-  local pipeline = require("captions.pipeline")
-  local st = { ranges = { { s = 0, e = 1000 } } }
-  check("range covered", pipeline.covered(st, { s = 100, e = 900 }))
-  check("range not covered", not pipeline.covered(st, { s = 900, e = 1100 }))
-  check("timecode", pipeline.timecode(30 * 60 * 60, 60) == "30:00" and pipeline.timecode(60 * 3725, 60) == "1:02:05")
-end
-
-do
-  -- whisper missed the first subtitle entirely; the next match is 50s later
-  local fps = 60
-  local segs = { { text = "I'm recording by the way.", s = 32, e = 101 }, { text = "Yeah what type", s = 3000, e = 3100 } }
-  local est = timing.estimate(segs)
-  local timed = { { text = "yeah", s = 3000, e = 3030 }, { text = "what", s = 3030, e = 3060 }, { text = "type", s = 3060, e = 3100 } }
-  local out = timing.retime(est, timed, fps, segs)
-  check("unmatched line keeps its subtitle time", out[1].s >= 31.99 and out[5].e <= 101.01, out[1].s .. "-" .. out[5].e)
-  check("matched words keep whisper time", out[6].matched and out[6].s == 3000)
 end
 
 do
@@ -212,19 +161,9 @@ do
 end
 
 do
-  -- whisper with voice detection, "Minecraft ones. I definitely could have."
-  local csv = 'start,end,text\n8480,8720," Minecraft"\n8720,9080," ones."\n11520,11620," I"\n11530,12080," definitely"\n12080,12530," could"\n12530,13170," have."\n'
-  local fps = 60
-  local timed = timing.parseWhisperCsv(csv, fps, 50 * fps)
-  local segs = { { text = "Minecraft ones. I definitely could have.", s = 58.47 * fps, e = 63.22 * fps } }
-  local words = timing.retime(timing.estimate(segs), timed, fps, segs)
-  check("word after pause starts after it", math.abs(words[3].s / fps - 61.52) < 0.05, words[3].s / fps)
-  local caps = chunk.segment(words, fps, chunk.defaults)
-  check("pause inside a subtitle splits the caption", #caps == 2 and caps[2].first == 3, #caps)
-
   local session = require("captions.session")
   local util = require("captions.util")
-  local old = { signature = "x", accurate = true, words = { {} }, editor = "kept" }
+  local old = { signature = "x", words = { {} }, editor = "kept" }
   local dir = os.tmpname()
   os.remove(dir)
   local fakeTl = { GetUniqueId = function() return "test-old-session" end }
@@ -235,7 +174,7 @@ do
   old.signature = session.signature(segs2)
   util.write(util.join(dir, "sessions", "test-old-session-1.lua"), util.serialize(old))
   local back = session.load(fakeTl, 1, segs2)
-  check("old session drops whisper timing, keeps lines", back and back.words == nil and not back.accurate and back.editor == "kept")
+  check("old session drops its timing, keeps lines", back and back.words == nil and back.editor == "kept")
   util.dataDir = realDataDir
   os.execute("rm -rf '" .. dir .. "'")
 end
@@ -552,6 +491,51 @@ do
   local state = { tombstones = { { key = "yeah", s = 905, e = 935, origS = 905 } } }
   local out, n = pipeline.dropTombstones(state, "yeah\nhello world\n\nyeah", caps, 30)
   check("tombstone drops its line", n == 1 and out == "yeah\nhello world\n" and state.tombstones == nil, out)
+end
+
+do
+  -- apply to selected takes list edits for the selected clips only
+  local pipeline = require("captions.pipeline")
+  local rapi = require("captions.resolve")
+  local presets = require("captions.presets")
+  local sync = require("captions.sync")
+  local function clip(id, s, e, shown)
+    local tool = { Name = "Template", text = shown,
+      GetInput = function(self, k) if k == "StyledText" then return self.text end end,
+      SetInput = function(self, k, v) if k == "StyledText" then self.text = v end end }
+    local comp = { data = { text = shown, words = { { text = shown, s = 0, e = e - s } }, origS = s },
+      GetToolList = function(_, _, kind) return kind == "TextPlus" and { tool } or {} end,
+      GetData = function(self) return self.data end,
+      SetData = function(self, _, v) self.data = v end }
+    return { id = id, s = s, e = e, tool = tool, comp = comp,
+      GetUniqueId = function(self) return self.id end,
+      GetStart = function(self) return self.s end,
+      GetEnd = function(self) return self.e end,
+      GetDuration = function(self) return self.e - self.s end,
+      GetFusionCompCount = function() return 1 end,
+      GetFusionCompByIndex = function(self) return self.comp end }
+  end
+  local items, placed, words, lines = {}, {}, {}, {}
+  for i = 1, 4 do
+    local s = i * 100
+    items[i] = clip("c" .. i, s, s + 60, "w" .. i)
+    placed[i] = { id = "c" .. i, s = s, e = s + 60, origS = s, key = "w" .. i }
+    words[i] = { text = "w" .. i, s = s, e = s + 60, seg = i }
+    lines[i] = "w" .. i
+  end
+  local state = { words = words }
+  sync.record(state, 2, placed)
+  local tl = { GetSetting = function() return "30" end, GetItemListInTrack = function() return items end }
+  local restyle, restyled = rapi.restyleItem, {}
+  rapi.restyleItem = function(it) restyled[#restyled + 1] = it.id return true end
+  lines[2], lines[3] = "wee2", "wee3"
+  local r = pipeline.applySelected(tl, state, table.concat(lines, "\n"), { items[1], items[2] }, presets.defaults)
+  rapi.restyleItem = restyle
+  local rec2 = sync.records(state, 2)["c2"]
+  check("selected: edited line put on its clip", r.done == 2 and r.updated == 1 and items[2].tool.text == "wee2"
+    and items[2].comp.data.text == "wee2" and rec2.key == "wee2", r.updated .. " " .. tostring(items[2].tool.text))
+  check("selected: unchanged line and unselected clips left alone", items[1].tool.text == "w1" and items[3].tool.text == "w3"
+    and sync.records(state, 2)["c3"].key == "w3" and #restyled == 2)
 end
 
 do

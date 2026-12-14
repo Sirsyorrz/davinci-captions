@@ -8,7 +8,7 @@ local fu = resolve:Fusion()
 local ui = require("captions.ui")
 local win, itm = ui.run(resolve, fu)
 print("built", win ~= nil, "presets", itm.Preset:Count() or "?", "fonts", itm.Font:Count() or "?")
-print("status", itm.Status.Text, "tools", itm.ToolsInfo.Text)
+print("status", itm.Status.Text)
 
 local function fire(id, event, ev)
   local fn = win.On[id] and win.On[id][event]
@@ -20,7 +20,6 @@ local function fire(id, event, ev)
   end
 end
 
-itm.Timing.CurrentIndex = 1
 fire("Load", "Clicked")
 print("after load:", itm.Status.Text, "|", itm.EditorInfo.Text)
 print((itm.Editor.PlainText or ""):sub(1, 200))

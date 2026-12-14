@@ -5,7 +5,7 @@ Turns DaVinci Resolve's own subtitle track into styled, animated Text+ captions.
 Resolve's transcription cuts lines on a character count, so captions often stop mid-phrase ("I'm gonna tell you the" / "specs of a brand new phone"). This script regroups the words into natural captions, lets you edit them, and places one Text+ per caption on a new video track with the preset you pick.
 
 - Regroups on sentence ends, commas and pauses, and avoids ending a caption or line on words like "the", "of" or "my"
-- Word timing from whisper when [chaptr](https://github.com/Sirsyorrz/chaptr) is installed, estimated from syllables otherwise
+- Word timing estimated from syllables within each subtitle
 - Built-in presets for long-form and short-form, plus your own
 - Per-word modes: words appear as they are spoken, or the spoken word is highlighted
 - Save a Text+ you styled and keyframed in the Inspector as a preset; its animation is stretched to fit every caption
@@ -13,7 +13,6 @@ Resolve's transcription cuts lines on a character count, so captions often stop 
 ## Requirements
 
 - DaVinci Resolve Studio 21 (the free version does not run script windows)
-- Optional: chaptr, with a speech model downloaded in its settings, for accurate word timing
 
 ## Install
 
@@ -26,19 +25,25 @@ Restart Resolve if it was open. The script is under **Workspace > Scripts > DaVi
 ## Use
 
 1. Make subtitles: **Timeline > Create Subtitles from Audio**.
-2. Open DaVinci Captions, pick the subtitle track and the timing (Accurate needs chaptr), and click **Load subtitles**.
+2. Open DaVinci Captions, pick the subtitle track and click **Load subtitles**.
 3. Edit the captions in the **Captions** tab. One caption per line: move line breaks to merge or split captions, and fix words. Timing follows the words. **Use Resolve's lines** makes one caption per subtitle, split and timed exactly like Resolve's track. **Re-split captions** throws your edits away and splits the subtitles again using the Layout settings on the Style tab, which is what you want after changing those.
 
-**In/Out points:** if the timeline has In and Out marks, Accurate only runs whisper between them and Generate only places captions between them. Do a long video in parts (say the first 30 minutes, then the next): each run adds to the timing from the earlier ones, and loading again over a part that's already done is instant.
+**In/Out points:** if the timeline has In and Out marks, Generate and Apply to track only place captions between them, so a long video can be done in parts.
 
-The loaded timing and your edited lines are saved per timeline, so closing the window or Resolve doesn't lose them, and loading the same subtitles again doesn't re-run whisper. If you change the subtitles in Resolve, the next load starts fresh.
+Your edited lines are saved per timeline, so closing the window or Resolve doesn't lose them. If you change the subtitles in Resolve, the next load starts fresh.
 4. Pick a preset (or tweak it in the **Style** tab) and click **Generate captions**. They go on a new video track named Captions.
 
 How long each caption stays up is set on the Style tab: **Hold after** (seconds after the last word), **Min seconds**, and **Bridge gaps** (gaps shorter than this between captions are closed so text doesn't blink off). Set them to 0 for captions that follow the voice as tightly as possible.
 
-**Apply to track** brings an existing caption track in line with the Captions list and the current preset. Captions whose text you didn't change stay exactly where they are on the timeline (including any you moved or trimmed) and are only restyled, so text edited in the Inspector stays too. Lines you split, merged or reworded are rebuilt and fitted around them. With In/Out set it only touches that range.
+**Edits go straight to the timeline:** once captions are placed, a second after you stop typing the change is made on the timeline too. A line whose words you fixed has its clip's text changed where the clip is, keeping the look it was styled with. Lines you split, merge, add or delete have their clips replaced, on the track the first of them was on. Changes to more than 20 captions at once (a big paste, or deleting most of the list) are left for Apply to track. Lines not on the timeline yet (not generated, or outside In/Out when you generated) are left for Generate or Apply too.
 
-**Apply to selected** restyles only the Text+ clips you've selected on the timeline (click, Ctrl+click for more) with the current preset, keeping their text and timing. The Captions list isn't changed. Handy for trying a look on a few captions, or giving some lines a different preset.
+**Right-click a caption** in the list for the menu below. Select several lines first (drag over them) and right-click inside the selection to act on all of them.
+- **Go to on the timeline:** moves the playhead to it.
+- **Move to V3: Speaker A** (one entry per video track) or **Move to a new track:** moves its clip there, for one track per speaker. Name the tracks in Resolve and the menu shows the names. Resolve can't move clips between tracks from a script, so the clip is remade on the other track with the same look, keyframes and text, and the old one deleted. If that track already has a clip at that time, it isn't moved. If the caption's clip is one of several clips selected on the timeline, all of them move.
+
+**Apply to track** is for style changes: it brings an existing caption track in line with the Captions list and the current preset. Captions whose text you didn't change stay exactly where they are on the timeline (including any you moved or trimmed) and are only restyled, so text edited in the Inspector stays too. Lines you split, merged or reworded are rebuilt and fitted around them. With In/Out set it only touches that range.
+
+**Apply to selected** restyles only the Text+ clips you've selected on the timeline (click, Ctrl+click for more) with the current preset, keeping their timing. Words you fixed in their lines of the Captions list are put on them too, as Apply to track does, but no clips are added or removed. Handy for trying a look on a few captions, or giving some lines a different preset.
 
 **Track colour:** each caption track gets its own clip colour when it's generated, and the box next to the Update track shows and changes it (every clip on that track, straight away). Resolve doesn't let scripts set the track header colour itself, so the clips carry it.
 
@@ -83,7 +88,6 @@ Presets are stored in `%APPDATA%\davinci-captions\presets` on Windows and `~/.lo
 
 ## Notes
 
-- Accurate timing renders the timeline audio into a `davinci-captions-tmp` folder on your first Media Storage location (Resolve only renders inside Media Storage), runs whisper on it, then deletes it. Your render settings are put back afterwards.
 - The first run in a project imports a small bin, **DaVinci Captions**, holding the Text+ every caption is made from. Leave it in the Media Pool.
 - Sound tags like "(music)" in the subtitles are skipped.
 
@@ -93,4 +97,4 @@ Presets are stored in `%APPDATA%\davinci-captions\presets` on Windows and `~/.lo
 luajit tests/run.lua                      # regrouping, timing and alignment
 ```
 
-`tests/live.lua`, `tests/gallery.lua` and `tests/smoke_ui.lua` drive a running Resolve through `fuscript` (Preferences > System > General > External scripting using: Local).
+`tests/live.lua`, `tests/gallery.lua`, `tests/smoke_live.lua` and the other `tests/smoke_*.lua` drive a running Resolve through `fuscript` (Preferences > System > General > External scripting using: Local).

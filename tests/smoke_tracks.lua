@@ -29,8 +29,6 @@ local ok, err = pcall(function()
     win.On[id][event]({})
     for _ = 1, 3 do ui.runPending() end
   end
-  itm.Timing.CurrentIndex = 1
-  fire("Timing", "CurrentIndexChanged")
   fire("Load", "Clicked")
   fire("Generate", "Clicked")
   print("generate:", itm.Status.Text)

@@ -1,7 +1,7 @@
 -- Remembers the loaded words and the edited captions per timeline and
--- subtitle track, so closing the panel doesn't throw away a whisper run or
--- the user's edits. A session is only reused while the subtitles it was made
--- from are unchanged.
+-- subtitle track, so closing the panel doesn't throw away the user's
+-- edits. A session is only reused while the subtitles it was made from are
+-- unchanged.
 local util = require("captions.util")
 
 local M = {}
@@ -30,11 +30,9 @@ end
 function M.load(timeline, track, segments)
   local data = util.deserialize(util.read(path(timeline, track)))
   if type(data) ~= "table" or data.signature ~= M.signature(segments) then return nil end
-  -- whisper timing from before voice detection was used is unreliable after
-  -- pauses; drop it and keep only the edited lines
-  if (data.version or 1) < M.VERSION then
-    data.words, data.accurate, data.ranges = nil, false, nil
-  end
+  -- timing saved by the first version is unreliable after pauses; drop it
+  -- and keep only the edited lines
+  if (data.version or 1) < M.VERSION then data.words = nil end
   return data
 end
 
@@ -43,13 +41,11 @@ function M.save(timeline, track, state, editor)
   util.mkdir(dir())
   local words = {}
   for i, w in ipairs(state.words) do
-    words[i] = { text = w.text, s = w.s, e = w.e, seg = w.seg, matched = w.matched or nil }
+    words[i] = { text = w.text, s = w.s, e = w.e, seg = w.seg }
   end
   util.write(path(timeline, track), util.serialize({
     version = M.VERSION,
     signature = M.signature(state.segments),
-    accurate = state.accurate,
-    ranges = state.ranges,
     words = words,
     editor = editor,
     split = state.split,

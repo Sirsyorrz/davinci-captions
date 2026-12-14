@@ -49,8 +49,6 @@ local ok, err = pcall(function()
   print("field now", itm.BoxColor.Text, "| swatch", itm.BoxColorSwatch.StyleSheet)
 
   -- generate on the copy
-  itm.Timing.CurrentIndex = 1
-  fire("Timing", "CurrentIndexChanged")
   fire("Load", "Clicked")
   fire("Generate", "Clicked")
   print("generate:", itm.Status.Text)

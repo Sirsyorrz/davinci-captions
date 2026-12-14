@@ -51,8 +51,6 @@ local ok, err = pcall(function()
     return t:GetInput("Font"), string.format("%.4f", t:GetInput("Size")), (style.getText(c, t):gsub("\n", " / "))
   end
 
-  itm.Timing.CurrentIndex = 1
-  fire("Timing", "CurrentIndexChanged")
   fire("Load", "Clicked")
   fire("Generate", "Clicked")
   print("generate:", itm.Status.Text)
@@ -158,8 +156,8 @@ local ok, err = pcall(function()
   print("  sizes before: cap3", midSize(a3), "cap5", midSize(a5), "fresh", midSize(fresh))
   itm.Size.Value = itm.Size.Value + 0.02
   fire("Size", "ValueChanged")
-  local done, skipped = pipeline.applySelected({ a3, fresh }, ui.currentPreset())
-  print("  apply to selected {cap3, fresh}:", done, skipped)
+  local r = pipeline.applySelected(tl, nil, nil, { a3, fresh }, ui.currentPreset())
+  print("  apply to selected {cap3, fresh}:", r.done, r.skipped)
   print("  sizes after: cap3", midSize(a3), "cap5 (unselected)", midSize(a5), "fresh", midSize(fresh), "| fresh text", (select(3, look(fresh))))
 
   -- custom animation from a keyframed Text+

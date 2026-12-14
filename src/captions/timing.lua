@@ -22,7 +22,7 @@ local function spread(words, first, last, from, to)
 end
 
 -- segments: { {text=, s=, e=}, ... } in frames. Every word gets a share of its
--- segment's time; good enough when whisper isn't available.
+-- segment's time.
 function M.estimate(segments)
   local words = {}
   for segIndex, seg in ipairs(segments) do
@@ -31,58 +31,6 @@ function M.estimate(segments)
       words[#words + 1] = { text = w, seg = segIndex }
     end
     if #words >= first then spread(words, first, #words, seg.s, seg.e) end
-  end
-  return words
-end
-
-local function parseCsvLine(line)
-  local s, e, quoted = line:match('^(%-?%d+),(%-?%d+),"(.*)"%s*$')
-  if s then return tonumber(s), tonumber(e), (quoted:gsub('""', '"')) end
-  s, e, quoted = line:match("^(%-?%d+),(%-?%d+),(.*)$")
-  if s then return tonumber(s), tonumber(e), quoted end
-end
-
--- whisper-cli -ml 1 -sow -ocsv output: start,end,"text" in milliseconds, one
--- word per row. Returns words in frames relative to offsetFrames.
-function M.parseWhisperCsv(csv, fps, offsetFrames)
-  local words = {}
-  for line in csv:gmatch("[^\r\n]+") do
-    local s, e, w = parseCsvLine(line)
-    if s then
-      w = text.trim(w)
-      -- [Music], *laughs*, (inaudible): sound tags, not speech
-      if w ~= "" and not w:find("^[%[%(%*].*[%]%)%*]$") then
-        words[#words + 1] = { text = w, s = offsetFrames + s / 1000 * fps, e = offsetFrames + e / 1000 * fps }
-      end
-    end
-  end
-  M.repairZeroLength(words)
-  M.clampLongWords(words, fps)
-  return words
-end
-
--- whisper glues the silence before a word onto that word, so a word after a
--- pause can claim several seconds. Pull its start in to a plausible length,
--- which turns the silence back into a gap the chunker can see.
-function M.clampLongWords(words, fps)
-  for _, w in ipairs(words) do
-    local longest = (0.3 * text.syllables(w.text) + 0.35) * fps
-    if w.e - w.s > longest then w.s = w.e - longest end
-  end
-  return words
-end
-
--- whisper often stamps a run of words with the same instant and gives the
--- whole span to the last one. Share that span out again.
-function M.repairZeroLength(words)
-  local i = 1
-  while i <= #words do
-    local j = i
-    while j < #words and words[j].e - words[j].s < 0.01 and math.abs(words[j + 1].s - words[i].s) < 0.01 do
-      j = j + 1
-    end
-    if j > i then spread(words, i, j, words[i].s, math.max(words[j].e, words[i].s)) end
-    i = j + 1
   end
   return words
 end
@@ -164,44 +112,6 @@ function M.align(a, b, window)
     end
   end
   return map
-end
-
--- Give every word in `words` times from `timed` (whisper), keeping the text of
--- `words`. Unmatched words are spread across the gap between matched ones.
--- With `segments`, whisper times are kept inside the subtitle each word came
--- from: whisper stretches the last word before a pause across the silence,
--- and a word matched far from its subtitle is a mismatch, not a correction.
-function M.retime(words, timed, fps, segments)
-  if #timed == 0 then return words end
-  local slack = 20 * fps
-  local j0 = 1
-  local window = function(i)
-    local t = words[i].s
-    while j0 < #timed and timed[j0].e < t - slack do j0 = j0 + 1 end
-    local j1 = j0
-    while j1 < #timed and timed[j1 + 1].s <= t + slack do j1 = j1 + 1 end
-    return j0 - 1, j1
-  end
-  local map = M.align(words, timed, window)
-
-  local slack = 0.25 * fps
-  local out = {}
-  for i, w in ipairs(words) do
-    local t = map[i] and timed[map[i]]
-    local s, e = t and t.s, t and t.e
-    local seg = segments and w.seg and segments[w.seg]
-    if s and seg then
-      local lo, hi = seg.s - slack, seg.e + slack
-      if e < lo or s > hi then
-        s, e = nil, nil
-      else
-        s, e = math.max(s, lo), math.min(e, hi)
-      end
-    end
-    out[i] = { text = w.text, seg = w.seg, s = s, e = e, matched = s ~= nil }
-  end
-  M.fillGaps(out, words)
-  return out
 end
 
 -- Unmatched words keep their estimated position relative to the matched words

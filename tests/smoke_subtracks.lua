@@ -30,8 +30,6 @@ local ok, err = pcall(function()
   print("after poll:", entries())
   itm.SubTrack.CurrentIndex = itm.SubTrack:Count() - 1
   print("picked", itm.SubTrack.CurrentText, "(the new empty one)")
-  itm.Timing.CurrentIndex = 1
-  fire("Timing", "CurrentIndexChanged")
   fire("Load", "Clicked")
   local n = 0
   for l in itm.Editor.PlainText:gmatch("[^\n]+") do if l:match("%w") then n = n + 1 end end

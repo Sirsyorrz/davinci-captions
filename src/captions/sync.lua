@@ -92,8 +92,15 @@ function M.rekey(state, oldKey, origS, newKey)
   end
 end
 
+-- A clip now shows another line of the list: its record and pin follow it.
+function M.retarget(state, rec, key, origS)
+  local pin = findPin(state.pins or {}, rec.key, rec.origS)
+  if pin then pin.key, pin.origS = key, origS end
+  rec.key, rec.origS = key, origS
+end
+
 -- Put pinned captions where the user left them. `tolerance` (frames) lets a
--- pin survive small timing changes, e.g. whisper run again on that part.
+-- pin survive small timing changes.
 -- Captions get `line` (their line in the list) and `origS` (start before
 -- pinning) so they can be found again after reordering.
 function M.applyPins(captions, pins, tolerance)

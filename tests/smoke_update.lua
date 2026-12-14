@@ -25,8 +25,6 @@ local ok, err = pcall(function()
   end
   local function lines() local n = 0 for l in (itm.Editor.PlainText .. "\n"):gmatch("([^\n]*)\n") do if l:match("%S") then n = n + 1 end end return n end
 
-  itm.Timing.CurrentIndex = 1
-  fire("Timing", "CurrentIndexChanged")
   fire("Load", "Clicked")
   print("load:", itm.Status.Text, lines(), "lines")
 
