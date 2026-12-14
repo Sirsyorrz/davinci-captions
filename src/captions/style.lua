@@ -49,6 +49,19 @@ local function setColor(tool, n, hex)
   tool:SetInput("Blue" .. n, b)
 end
 
+-- Text+ offset of a shadow cast by light from `angle` degrees.
+function M.shadowOffset(angle, distance)
+  local a = math.rad(angle or 135)
+  return { -math.cos(a) * distance, -math.sin(a) * distance }
+end
+
+function M.shadowAngle(x, y)
+  local distance = math.sqrt(x * x + y * y)
+  if distance == 0 then return 135, 0 end
+  local angle = math.floor(math.deg(math.atan2(-y, -x)) + 0.5)
+  return angle, distance
+end
+
 -- Must not run inside comp:Lock(): Text+ only creates an element's inputs once
 -- it is enabled, and a locked comp defers that, so the settings would vanish.
 function M.applyLook(tool, look)
@@ -78,7 +91,7 @@ function M.applyLook(tool, look)
 
   if look.shadow.on then
     tool:SetInput("ElementShape3", 0)
-    tool:SetInput("Offset3", { look.shadow.offset, -look.shadow.offset })
+    tool:SetInput("Offset3", M.shadowOffset(look.shadow.angle, look.shadow.distance))
     tool:SetInput("SoftnessX3", look.shadow.softness)
     tool:SetInput("SoftnessY3", look.shadow.softness)
     tool:SetInput("Opacity3", look.shadow.opacity)
@@ -115,6 +128,15 @@ function M.readLook(tool, base)
   look.color = util.rgbToHex(num("Red1", 1), num("Green1", 1), num("Blue1", 1))
   look.outline.on = num("Enabled2", 0) == 1
   look.shadow.on = num("Enabled3", 0) == 1
+  if look.shadow.on then
+    local o = tool:GetInput("Offset3")
+    if type(o) == "table" and type(o[1]) == "number" and type(o[2]) == "number" then
+      look.shadow.angle, look.shadow.distance = M.shadowAngle(o[1], o[2])
+    end
+    look.shadow.softness = num("SoftnessX3", look.shadow.softness)
+    look.shadow.opacity = num("Opacity3", look.shadow.opacity)
+    look.shadow.color = util.rgbToHex(num("Red3", 0), num("Green3", 0), num("Blue3", 0))
+  end
   look.box.on = num("Enabled4", 0) == 1
   return look
 end

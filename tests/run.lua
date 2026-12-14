@@ -581,5 +581,35 @@ do
   check("custom offset", plan.Center[0][1] == 0.5 and math.abs(plan.Center[0][2] - 0.1) < 1e-9)
 end
 
+do
+  local style = require("captions.style")
+  local presets = require("captions.presets")
+  local o = style.shadowOffset(135, math.sqrt(2) * 0.01)
+  check("shadow 135 falls down right", math.abs(o[1] - 0.01) < 1e-9 and math.abs(o[2] + 0.01) < 1e-9)
+  o = style.shadowOffset(90, 0.02)
+  check("shadow 90 falls straight down", math.abs(o[1]) < 1e-9 and math.abs(o[2] + 0.02) < 1e-9)
+  local a, d = style.shadowAngle(0.01, -0.01)
+  check("shadow angle round trip", a == 135 and math.abs(d - math.sqrt(2) * 0.01) < 1e-9, a)
+  local old = presets.upgrade({ look = { shadow = { on = true, offset = 0.006 } } })
+  check("old shadow offset upgraded", old.look.shadow.angle == 135 and math.abs(old.look.shadow.distance - 0.006 * math.sqrt(2)) < 1e-9
+    and old.look.shadow.offset == nil)
+  check("builtins have no offset", presets.find("Soft Shadow").look.shadow.offset == nil)
+end
+
+do
+  local style = require("captions.style")
+  local presets = require("captions.presets")
+  local o = style.shadowOffset(135, math.sqrt(2) * 0.01)
+  check("shadow 135 falls down right", math.abs(o[1] - 0.01) < 1e-9 and math.abs(o[2] + 0.01) < 1e-9)
+  o = style.shadowOffset(90, 0.02)
+  check("shadow 90 falls straight down", math.abs(o[1]) < 1e-9 and math.abs(o[2] + 0.02) < 1e-9)
+  local a, d = style.shadowAngle(0.01, -0.01)
+  check("shadow angle round trip", a == 135 and math.abs(d - math.sqrt(2) * 0.01) < 1e-9, a)
+  local old = presets.upgrade({ look = { shadow = { on = true, offset = 0.006 } } })
+  check("old shadow offset upgraded", old.look.shadow.angle == 135 and math.abs(old.look.shadow.distance - 0.006 * math.sqrt(2)) < 1e-9
+    and old.look.shadow.offset == nil)
+  check("builtins have no offset", presets.find("Soft Shadow").look.shadow.offset == nil)
+end
+
 print(string.format("%d/%d passed", count - failures, count))
 os.exit(failures == 0 and 0 or 1)

@@ -60,6 +60,8 @@ local FIELDS = {
   { "look.shadow.color", "ShadowColor", "hex" },
   { "look.shadow.opacity", "ShadowOpacity", "double" },
   { "look.shadow.softness", "ShadowSoftness", "double" },
+  { "look.shadow.angle", "ShadowAngle", "int" },
+  { "look.shadow.distance", "ShadowDistance", "double" },
   { "look.box.on", "BoxOn", "check" },
   { "look.box.color", "BoxColor", "hex" },
   { "look.box.opacity", "BoxOpacity", "double" },
@@ -206,6 +208,9 @@ function M.run(resolve, fu)
   local POP_AT_TIP = "Pop: when the overshoot peaks, as a percent of the In frames"
   local CUSTOM_TIP = "Keyframe a Text+ on the timeline (Title tab in the Inspector: size, position, rotation, opacity, anything), select it and press this. "
     .. "Keys in the first half of the clip become the In animation, keys in the second half the Out animation. Set In or Out to custom to use them; Frames stretches them."
+  local SHADOW_ANGLE_TIP = "Where the light comes from, as in Photoshop: 0 is the right, 90 the top. 135 casts the shadow down and to the right"
+  local SHADOW_DISTANCE_TIP = "How far the shadow falls from the text"
+  local SHADOW_SIZE_TIP = "How soft the shadow is (0 is a hard edge)"
   local GAP_TIP = "Gaps between captions shorter than this (seconds) are closed so text doesn't blink off"
   local HOLD_TIP = "Seconds a caption stays up after its last word"
 
@@ -223,7 +228,9 @@ function M.run(resolve, fu)
     heading("Effects"),
     srow({ check("OutlineOn", "Outline"), hex("OutlineColor"), SL("Thickness"), dbl("OutlineThickness", 0, 0.5, 0.01) }),
     srow({ check("ShadowOn", "Shadow"), hex("ShadowColor"), SL("Opacity"), dbl("ShadowOpacity", 0, 1, 0.05, 2),
-      SL("Softness"), dbl("ShadowSoftness", 0, 50, 1, 1) }),
+      SL("Size", SHADOW_SIZE_TIP), dbl("ShadowSoftness", 0, 50, 1, 1, SHADOW_SIZE_TIP) }),
+    srow({ nil, nil, SL("Angle", SHADOW_ANGLE_TIP), ui:SpinBox({ ID = "ShadowAngle", Minimum = -180, Maximum = 180, Suffix = "\194\176", Wrapping = true, Weight = WF, ToolTip = SHADOW_ANGLE_TIP }),
+      SL("Distance", SHADOW_DISTANCE_TIP), dbl("ShadowDistance", 0, 0.5, 0.001, 3, SHADOW_DISTANCE_TIP) }),
     srow({ check("BoxOn", "Box"), hex("BoxColor"), SL("Opacity"), dbl("BoxOpacity", 0, 1, 0.05, 2),
       SL("Padding"), dbl("BoxPadding", 0, 2, 0.05, 2), check("BoxPerLine", "Per line", "One box behind each line instead of one around the whole caption") }),
     ui:VGap(6),

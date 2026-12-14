@@ -27,7 +27,10 @@ M.defaults = {
     case = "none",
     stripPunctuation = false,
     outline = { on = true, color = "#000000", thickness = 0.04 },
-    shadow = { on = false, color = "#000000", opacity = 0.6, offset = 0.012, softness = 6 },
+    -- angle: where the light comes from, as in Photoshop (0 right, 90 top),
+    -- so the shadow falls the opposite way; distance and softness as Text+
+    -- takes them
+    shadow = { on = false, color = "#000000", opacity = 0.6, angle = 135, distance = 0.017, softness = 6 },
     box = { on = false, color = "#000000", opacity = 0.7, padding = 0.25, round = 0.25, perLine = true },
   },
   layout = {
@@ -59,8 +62,19 @@ M.defaults = {
   captured = false,
 }
 
+-- Presets saved before angle and distance had one offset used for both x and
+-- y, a shadow down and to the right.
+function M.upgrade(t)
+  local sh = type(t.look) == "table" and t.look.shadow
+  if type(sh) == "table" and sh.offset and not sh.distance then
+    sh.angle, sh.distance = 135, sh.offset * math.sqrt(2)
+  end
+  if type(sh) == "table" then sh.offset = nil end
+  return t
+end
+
 local function preset(t)
-  return util.merge(M.defaults, t)
+  return util.merge(M.defaults, M.upgrade(t))
 end
 
 M.builtins = {
@@ -80,7 +94,7 @@ M.builtins = {
     look = {
       style = "Semibold",
       outline = { on = false },
-      shadow = { on = true, opacity = 0.8, offset = 0.006, softness = 10 },
+      shadow = { on = true, opacity = 0.8, distance = 0.009, softness = 10 },
     },
     animation = { inFrames = 8, outFrames = 8 },
   }),
@@ -113,7 +127,7 @@ M.builtins = {
       case = "upper",
       stripPunctuation = true,
       outline = { thickness = 0.09 },
-      shadow = { on = true, opacity = 0.5, offset = 0.008, softness = 4 },
+      shadow = { on = true, opacity = 0.5, distance = 0.011, softness = 4 },
     },
     layout = { maxCharsPerLine = 18, maxLines = 1, maxWords = 3, maxSeconds = 2.5, minSeconds = 0.4, lingerSeconds = 0.2 },
     animation = { mode = "highlight", inStyle = "pop", inFrames = 5, outStyle = "none", highlightColor = "#3DF06A" },
